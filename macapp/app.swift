@@ -23,6 +23,8 @@ struct SyncState: Codable {
     var peers: [String: Peer]
     /// 被 Mac 端暂停同步的设备（按 device id）
     var paused: [String: Bool]?
+    /// 是否开启跨网络访问（tailcat 隧道）
+    var remote: Bool?
 }
 
 /// 设备在线与保留策略。
@@ -96,8 +98,14 @@ func baseDir() -> URL {
         .deletingLastPathComponent()
 }
 
-let dataDir = URL(fileURLWithPath: NSHomeDirectory())
-    .appendingPathComponent("Library/Application Support/NetSync")
+let dataDir: URL = {
+    // 开发 / 自动化测试可以把状态目录挪走，避免碰用户的真实配置。
+    if let custom = ProcessInfo.processInfo.environment["NETSYNC_HOME"], !custom.isEmpty {
+        return URL(fileURLWithPath: custom)
+    }
+    return URL(fileURLWithPath: NSHomeDirectory())
+        .appendingPathComponent("Library/Application Support/NetSync")
+}()
 let stateDir = dataDir
 let configURL = stateDir.appendingPathComponent("config.json")
 
@@ -1172,6 +1180,9 @@ final class MainWindowController: NSWindowController {
     private let addressLabel = NSTextField(labelWithString: "")
     private let qrView = NSImageView()
     private let copyButton = ActionButton("复制", tone: .quiet, target: nil, action: nil, size: 10)
+    private let remoteButton = ActionButton("跨网络访问", tone: .secondary,
+                                            target: nil, action: nil, icon: "network", size: 10)
+    private var remoteSheet: RemoteSheetController?
 
     // 工作区
     private let headerStatus = Pill(text: "正在启动", color: Theme.muted, fill: Theme.cardSoft)
@@ -1204,7 +1215,12 @@ final class MainWindowController: NSWindowController {
         super.showWindow(sender)
         state = loadState()
         refreshQR()
-        if let s = state { server.start(with: s) }
+        if let s = state {
+            server.start(with: s)
+            if s.remote == true, TailcatTunnel.shared.binaryURL != nil {
+                TailcatTunnel.shared.setEnabled(true, port: UInt16(s.port))
+            }
+        }
         reload(force: true)
         timer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
             self?.reload()
@@ -1332,7 +1348,7 @@ final class MainWindowController: NSWindowController {
 
         let name = label("内网同步", size: 17, weight: .semibold)
         let tag = NSTextField(labelWithAttributedString:
-            attributedLabel("局域网直传 · 不经过云端", font: Theme.sans(9), color: Theme.faint))
+            attributedLabel("局域网直传 · 可选加密隧道", font: Theme.sans(9), color: Theme.faint))
         tag.translatesAutoresizingMaskIntoConstraints = false
         let brand = hstack([logoBox, vstack([name, tag], spacing: 1), NSView()], spacing: 11,
                            alignment: .centerY)
@@ -1368,6 +1384,9 @@ final class MainWindowController: NSWindowController {
             stepLine("3", "保持窗口打开，自动同步"),
         ], spacing: 9)
 
+        remoteButton.target = self
+        remoteButton.action = #selector(openRemoteSheet)
+
         addressLabel.font = Theme.mono(9.5)
         addressLabel.textColor = Theme.faint
         addressLabel.translatesAutoresizingMaskIntoConstraints = false
@@ -1394,12 +1413,13 @@ final class MainWindowController: NSWindowController {
         spacer.heightAnchor.constraint(greaterThanOrEqualToConstant: 6).isActive = true
 
         // 内容自上而下自然排列，多余空白只落在间隔器上
-        let stack = vstack([brand, pairPanel, steps, spacer, divider, addressRow, privacy],
+        let stack = vstack([brand, pairPanel, steps, remoteButton, spacer, divider, addressRow, privacy],
                            spacing: 16)
         stack.setContentHuggingPriority(.required, for: .vertical)
         stack.setCustomSpacing(22, after: brand)
         stack.setCustomSpacing(14, after: pairPanel)
-        stack.setCustomSpacing(18, after: steps)
+        stack.setCustomSpacing(12, after: steps)
+        stack.setCustomSpacing(6, after: remoteButton)
         stack.setCustomSpacing(18, after: divider)
         stack.setCustomSpacing(12, after: addressRow)
         sidebar.addSubview(stack)
@@ -1444,7 +1464,7 @@ final class MainWindowController: NSWindowController {
         // 页头固定在顶部，主画布占满其余空间
         let eyebrowLabel = eyebrow("同步空间", color: Theme.faint)
         let title = label("局域网直连", size: 24, weight: .semibold)
-        let subtitle = label("手机与这台 Mac 直接传文件，不经过云端。", size: 12, color: Theme.muted)
+        let subtitle = label("手机与这台 Mac 直接传文件；开启跨网络后可远程同步。", size: 12, color: Theme.muted)
         let heading = vstack([eyebrowLabel, title, subtitle], spacing: 4)
         heading.setCustomSpacing(7, after: eyebrowLabel)
 
@@ -1513,6 +1533,7 @@ final class MainWindowController: NSWindowController {
 
         let port = state?.port ?? 8765
         addressLabel.stringValue = "\(ip):\(port)"
+        remoteButton.setTitle(TailcatTunnel.shared.isEnabled ? "跨网络 · 已开启" : "跨网络访问")
 
         if running {
             let waiting = !peers.isEmpty && online.isEmpty
@@ -1557,6 +1578,42 @@ final class MainWindowController: NSWindowController {
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) { [weak self] in
             self?.copyButton.setTitle("复制")
         }
+    }
+
+    @objc private func openRemoteSheet() {
+        guard TailcatTunnel.shared.binaryURL != nil else {
+            let alert = NSAlert()
+            alert.messageText = "未内置跨网络组件"
+            alert.informativeText = "构建前先安装 tailcat：\nbrew install tailcat\n然后重新运行 ./build-mac.sh。"
+            alert.addButton(withTitle: "好")
+            alert.runModal()
+            return
+        }
+        guard let window else { return }
+        if let existing = remoteSheet, let sheetWindow = existing.window,
+           sheetWindow.isVisible {
+            sheetWindow.makeKeyAndOrderFront(nil)
+            return
+        }
+        let sheet = RemoteSheetController(
+            getPairing: { [weak self] in
+                (self?.state?.token ?? "",
+                 Host.current().localizedName ?? "Mac",
+                 self?.state?.port ?? 8765)
+            },
+            setEnabled: { [weak self] enabled in self?.setRemoteEnabled(enabled) })
+        sheet.onClose = { [weak self] in self?.remoteSheet = nil }
+        remoteSheet = sheet
+        sheet.present(on: window)
+    }
+
+    private func setRemoteEnabled(_ enabled: Bool) {
+        guard var state else { return }
+        state.remote = enabled
+        saveState(state)
+        self.state = state
+        TailcatTunnel.shared.setEnabled(enabled, port: UInt16(state.port))
+        reload(force: true)
     }
 
     @objc private func addFolder() {
@@ -1751,6 +1808,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        TailcatTunnel.shared.stop()
         let w = "will terminate at \(Date())\n"
         if let h = try? FileHandle(forWritingTo: URL(fileURLWithPath: "/tmp/netsync-life.log")) {
             h.seekToEndOfFile(); h.write(w.data(using: .utf8)!); try? h.close()

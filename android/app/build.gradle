@@ -8,8 +8,8 @@ android {
         applicationId "com.lvhao.netsync"
         minSdk 26
         targetSdk 34
-        versionCode 2
-        versionName "2.0"
+        versionCode 3
+        versionName "2.1"
     }
 
     compileOptions {
@@ -18,7 +18,13 @@ android {
     }
 
     sourceSets {
-        main { jniLibs.srcDirs = [] }
+        // 跨网络组件由 fetch-tailcat.sh 放到这里；缺失时 App 仍可用局域网同步。
+        main { jniLibs.srcDirs = ['src/main/jniLibs'] }
+    }
+
+    packaging {
+        // 必须解压到 nativeLibraryDir，才能在那里执行 tailcat。
+        jniLibs { useLegacyPackaging = true }
     }
 
     buildTypes {

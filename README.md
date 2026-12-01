@@ -5,16 +5,19 @@
 <h1 align="center">NetSync · 内网同步</h1>
 
 <p align="center">
-  Mac ↔ Android 在同一个 Wi-Fi 下直接互传文件 —— 不经过云服务，不需要账号，不装服务器。
+  Mac ↔ Android 在同一个 Wi-Fi 下直接互传文件 —— 不经过云服务，不需要账号，不装服务器。<br>
+  不在同一个网络时，可以开启可选的跨网络加密隧道（实验性）。
 </p>
 
 <p align="center">
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue.svg"></a>
   <img alt="macOS 12+" src="https://img.shields.io/badge/macOS-12%2B-black">
   <img alt="Android 8.0+" src="https://img.shields.io/badge/Android-8.0%2B-3ddc84">
+  <img alt="跨网络：实验性" src="https://img.shields.io/badge/%E8%B7%A8%E7%BD%91%E7%BB%9C-%E5%AE%9E%E9%AA%8C%E6%80%A7-C77700">
 </p>
 
-Local-first file sync between macOS and Android over your LAN. No cloud, no accounts, no relay.
+Local-first file sync between macOS and Android over your LAN, with an optional
+WireGuard-based tunnel for when the two devices aren't on the same network.
 
 ---
 
@@ -22,17 +25,18 @@ Local-first file sync between macOS and Android over your LAN. No cloud, no acco
 
 手机和电脑明明在同一个 Wi-Fi 下，传文件却还要经过别人的服务器：网盘限速、微信压图、iCloud 只能同步它自己管的目录。
 
-NetSync 只做一件事：**在你自己的局域网里，把两个文件夹同步成一样**。数据不离开你的网络。
+NetSync 默认只做一件事：**在你自己的局域网里，把两个文件夹同步成一样**。数据不离开你的网络；需要时再手动开一条端到端加密的跨网络隧道。
 
 ## 特性
 
 - **局域网直连**：Mac 端内嵌 HTTP 服务，手机直连电脑，不经过任何第三方
+- **跨网络（实验性）**：手机不在同一 Wi-Fi 时，通过 [tailcat](https://github.com/tailscale/tailcat) 的 WireGuard 数据平面连接；能打洞就直连，打不通自动经 DERP 中继
 - **一个二维码**：同时承担「下载 Android App」和「配对」，扫码即用
 - **自动同步**：手机 App 回到前台立即同步一次，之后每 60 秒一次；也可以手动点「立即同步」
 - **双向同步**：新增 / 修改 / 删除都会同步；两边同时修改时保留较新的一份，另一份存为冲突副本
 - **多文件夹**：Mac 端可添加任意多个目录，手机上为每个目录选择本地位置
 - **设备管理**：同步拓扑图实时显示在线 / 离线，可单独暂停某台手机的同步
-- **零外部依赖**：Mac 端是原生 App，不需要 Docker、数据库或常驻终端
+- **零外部依赖**：Mac 端是原生 App，不需要 Docker、数据库或常驻终端；跨网络组件已内置在 App / APK 里
 
 ## 截图
 
@@ -55,6 +59,23 @@ NetSync 只做一件事：**在你自己的局域网里，把两个文件夹同�
 - 手机按「大小 + 修改时间」判断文件是否变化，只传有变化的文件
 - 服务状态保存在 `~/Library/Application Support/NetSync/`
 
+跨网络时，同一套 HTTP 协议跑在 tailcat 隧道里：
+
+```text
+┌──────────────┐   HTTP :随机端口   ┌───────────────┐   WireGuard    ┌───────────────┐
+│ Android App  │  ⇄              ⇄  │ tailcat 客户端 │  ⇄ 直连/DERP ⇄ │ tailcat 服务端 │
+└──────────────┘                    └───────────────┘                └───────┬───────┘
+                                                                           │ HTTP :8765
+                                                                    ┌──────▼───────┐
+                                                                    │ macOS App    │
+                                                                    └──────────────┘
+```
+
+- Mac 端开启「跨网络访问」后生成一个固定的 `tc...` 设备地址（内含 WireGuard 预共享密钥）
+- 手机端保存地址和配对令牌，本地起 `tailcat forward`，把 `127.0.0.1` 的随机端口转发到 Mac 的同步端口
+- 隧道优先尝试 UDP 打洞直连；打不通时经 Tailscale 的公共 DERP 中继（限速、节点在海外）
+- 不需要 Tailscale 账号，也不修改系统路由或 DNS
+
 ## 快速开始
 
 ### 1. 构建 Mac 端
@@ -70,16 +91,31 @@ open NetSync.app
 
 首次打开会请求文件夹访问权限，选择要同步的目录并允许。
 
+跨网络功能需要构建时能找到 tailcat（0.8.0+）：
+
+```bash
+brew install tailcat
+./build-mac.sh
+```
+
+没有安装也能构建，只是「跨网络访问」不可用。构建脚本按 `NETSYNC_TAILCAT` →
+`out/tailcat` → PATH → Homebrew 的顺序查找，并把二进制签名后放进 App。
+
 也可以双击 `启动同步.command`，直接用命令行版服务。
 
 ### 2. 构建 Android 端
 
-需要 JDK 17、Android SDK 34 和 Gradle。
+需要 JDK 17、Android SDK 34 和 Gradle。跨网络组件需要先下载：
 
 ```bash
+./android/fetch-tailcat.sh
 cd android
 gradle assembleDebug
 ```
+
+脚本会从 tailcat v0.8.0 的 GitHub Release 下载 Android arm64 组件并校验 SHA256。
+不执行也能构建，但 APK 不含跨网络组件（手机端会提示不支持）；带组件的 APK 大约多 8 MB，
+且跨网络仅 arm64 手机可用。
 
 产物在 `android/app/build/outputs/apk/debug/app-debug.apk`。
 
@@ -102,12 +138,25 @@ cp android/app/build/outputs/apk/debug/app-debug.apk out/netsync.apk
 
 完成。之后手机回到前台会自动同步。
 
+### 4. 跨网络配对（可选）
+
+手机不在同一个 Wi-Fi 时：
+
+1. Mac 侧栏点「跨网络访问」→「开启跨网络访问」
+2. 状态变成「已就绪」后，让手机扫面板里的二维码；不方便扫码时点「复制配对信息」发给手机
+3. 手机打开「内网同步」→「已有配对信息？点此粘贴」→ 粘贴 → 连接
+4. 状态显示「跨网络 · 已加密」后，同步行为和局域网一样
+
+设备地址首次生成后保持不变，App 重启也不用重新配对。配对信息包含密钥，等同于密码，请只发给自己。
+想换一个地址：退出 App，删除 `~/Library/Application Support/NetSync/tailcat/netsync.private.json`，再重新开启。
+
 ## 使用
 
 ### Mac 端
 
 - 双击 `NetSync.app` 即可，不需要开终端
 - 左侧是使用说明：**一个二维码**同时承担安装与配对（已装 App 会直接打开配对，没装则先下载）
+- 左侧「跨网络访问」：手机不在同一 Wi-Fi 时开启隧道，面板里提供配对二维码/文本；状态会显示启动中、已就绪或失败原因
 - 右侧是一张同步拓扑图，也是唯一的操作区：
   - 左卡片 = 这台电脑 + 文件夹清单（名称下显示完整路径）
   - 卡片底部「＋ 添加文件夹」是新增目录的唯一入口
@@ -116,7 +165,7 @@ cp android/app/build/outputs/apk/debug/app-debug.apk out/netsync.apk
   - 90 秒收不到手机心跳即显示离线；离线超过 2.5 分钟自动从拓扑移除，
     同一台手机重新配对产生的新设备 ID 也会顶掉同名的旧节点
   - 点连线可暂停或恢复这台手机的同步
-- 关掉窗口即停止服务（菜单栏图标可重新打开）
+- 关掉窗口后服务继续在菜单栏运行，点菜单栏图标可重新打开窗口
 
 ### 同步规则
 
@@ -154,10 +203,12 @@ NETSYNC_FOLDER=~/notes ./run-server.sh        # 指定同步目录（默认当�
 
 ## 安全
 
-- 只监听局域网，不经过任何第三方服务器
+- 局域网模式只监听本机端口，不经过任何第三方服务器
+- 跨网络模式使用 WireGuard 端到端加密；DERP 中继只转发加密后的数据，看不到文件内容，但能看到连接元数据（IP、时间、流量大小）
 - 所有文件请求都要带配对令牌（`X-Sync-Token`）
-- 令牌首次启动随机生成，只保存在本机
-- **注意**：传输是明文 HTTP，安全性依赖你对局域网环境的信任，不要暴露到公网
+- `/pair` 和 `/api/pair` 只在局域网可达；即使有人拿到 `tc...` 地址，也不能通过隧道换取令牌
+- 令牌首次启动随机生成，只保存在本机；跨网络的 `tc...` 地址本身也是凭据，请和配对信息一起保密
+- **注意**：局域网传输仍是明文 HTTP，安全性依赖你对局域网环境的信任
 
 ## 项目结构
 
@@ -167,10 +218,14 @@ net-sync/
 │   ├── main.swift
 │   ├── app.swift           # 窗口、二维码、同步拓扑图
 │   ├── server.swift        # 内嵌 HTTP 同步服务
+│   ├── tailcat.swift       # 跨网络隧道（tailcat 子进程管理）
+│   ├── remote.swift        # 「跨网络访问」面板
 │   ├── Info.plist
 │   └── icon/               # App 图标源文件
 ├── android/                # Android 客户端（Java + ZXing 扫码）
-│   └── app/src/main/java/com/lvhao/netsync/
+│   ├── app/src/main/java/com/lvhao/netsync/
+│   └── fetch-tailcat.sh    # 下载并校验 tailcat Android 组件
+├── licenses/               # 第三方许可证
 ├── mac_server.py           # 命令行版服务
 ├── mac_gui.py              # 旧版 Python GUI（保留参考）
 ├── build-mac.sh            # 构建 NetSync.app
@@ -182,7 +237,8 @@ net-sync/
 
 ## 已知限制
 
-- 仅在同一个局域网内可用，不做 NAT 穿透 / 中继
+- 默认局域网直连；跨网络是实验性功能，依赖 Tailscale 的公共 DERP 中继，速度取决于网络，且仅 arm64 Android 可用
+- 跨网络需要 Mac 构建时内置 tailcat，手机 APK 需要执行过 `./android/fetch-tailcat.sh`
 - 手机端是轮询同步（前台每 60 秒），不是实时监听
 - 按整文件传输，没有块级增量
 - 数据库文件（`*.db` / `*.sqlite`）默认跳过，避免同步到写入中的状态
@@ -195,6 +251,7 @@ net-sync/
 
 ## 致谢
 
+- [tailcat](https://github.com/tailscale/tailcat)（BSD-3-Clause）—— 跨网络传输，Tailscale 数据平面
 - [ZXing](https://github.com/zxing/zxing)（Apache-2.0）—— Android 端扫码
 - [AndroidX CameraX](https://developer.android.com/jetpack/androidx/releases/camera) —— 相机预览
 - [qrcode](https://github.com/lincolnloop/python-qrcode) —— 命令行版配对二维码

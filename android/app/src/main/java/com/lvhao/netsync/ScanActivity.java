@@ -32,6 +32,7 @@ import com.google.zxing.PlanarYUVLuminanceSource;
 import com.google.zxing.Result;
 import com.google.zxing.common.HybridBinarizer;
 
+import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.util.Collections;
@@ -263,10 +264,19 @@ public class ScanActivity extends Activity {
         final String payload = raw.trim();
 
         // 旧格式：{"v":2,"host":...,"token":...}
+        // 跨网络格式：{"v":3,"tc":...,"token":...}
         if (payload.startsWith("{")) {
             try {
                 JSONObject o = new JSONObject(payload);
-                finishPairing(o.getString("host"), o.optInt("port", 8765), o.getString("token"));
+                String token = o.optString("token", "");
+                String tunnel = o.optString("tc", "");
+                if (!tunnel.isEmpty()) {
+                    if (token.isEmpty()) throw new JSONException("missing token");
+                    finishRemotePairing(tunnel, token, o.optString("name", "电脑"),
+                            o.optInt("port", 8765));
+                } else {
+                    finishPairing(o.getString("host"), o.optInt("port", 8765), token);
+                }
             } catch (Exception ignored) {
                 Log.d(TAG, "ignored QR: " + payload);
             }
@@ -300,7 +310,7 @@ public class ScanActivity extends Activity {
         java.net.HttpURLConnection c = null;
         try {
             java.net.URL u = new java.net.URL("http://" + host + ":" + port + "/api/pair");
-            c = (java.net.HttpURLConnection) u.openConnection();
+            c = (java.net.HttpURLConnection) u.openConnection(java.net.Proxy.NO_PROXY);
             c.setConnectTimeout(6000);
             c.setReadTimeout(6000);
             int code = c.getResponseCode();
@@ -329,16 +339,29 @@ public class ScanActivity extends Activity {
 
     private void finishPairing(String host, int port, String token) {
         runOnUiThread(() -> {
-            Config cfg = Config.load(this);
-            boolean sameHost = host.equals(cfg.host) && port == cfg.port && token.equals(cfg.token);
-            cfg.host = host;
-            cfg.port = port;
-            cfg.token = token;
-            if (!sameHost) cfg.pairs.clear();
-            cfg.save(this);
-
+            Config.applyLan(this, host, port, token);
+            new Thread(TailcatTunnel::stop).start();
             done = true;
             hint.setText("配对成功，正在读取文件夹…");
+            setResult(RESULT_OK, new Intent());
+            finish();
+        });
+    }
+
+    /** 跨网络配对：地址里已经带 token，不需要再访问电脑。 */
+    private void finishRemotePairing(String tunnel, String token, String name, int port) {
+        if (!TailcatTunnel.isSupported()) {
+            runOnUiThread(() -> {
+                done = false;
+                hint.setText("这个安装包不含跨网络组件（需要 arm64 手机）");
+                toast("此安装包不含跨网络组件");
+            });
+            return;
+        }
+        runOnUiThread(() -> {
+            Config.applyRemote(this, tunnel, token, name, port);
+            done = true;
+            hint.setText("配对成功，正在建立加密隧道…");
             setResult(RESULT_OK, new Intent());
             finish();
         });

@@ -192,6 +192,18 @@
             android:text="扫码添加电脑" />
 
         <TextView
+            android:id="@+id/paste"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:gravity="center"
+            android:paddingTop="8dp"
+            android:paddingBottom="8dp"
+            android:text="已有配对信息？点此粘贴"
+            android:textColor="@color/faint"
+            android:textSize="11sp" />
+
+        <TextView
             android:id="@+id/last_sync"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
@@ -280,7 +292,7 @@
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="4dp"
-                android:text="点上方按钮扫描 Mac 窗口里的二维码"
+                android:text="点上方按钮扫描 Mac 二维码，或粘贴配对信息"
                 android:textColor="@color/faint"
                 android:textSize="11sp" />
         </LinearLayout>

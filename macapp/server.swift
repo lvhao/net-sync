@@ -146,6 +146,15 @@ final class SwiftServer {
             }
         }
 
+        // 配对页会带出令牌，只允许局域网直连访问。
+        // 通过 tailcat 隧道进来的连接源地址是 127.0.0.1，不能让它拿到令牌。
+        if method == "GET", path == "/pair" || path == "/api/pair" || path == "/install" {
+            if isLoopback(conn) {
+                respond(conn, 403, json: ["error": "pairing is LAN-only"])
+                return
+            }
+        }
+
         // 安装页 / 配对落地页 / APK 下载不需要令牌：手机还没装 App 时也能用
         if method == "GET", path == "/pair" {
             servePair(conn, state: state)
@@ -181,7 +190,7 @@ final class SwiftServer {
         switch (method, path) {
         case ("GET", "/api/ping"):
             respond(conn, 200, json: [
-                "ok": true, "app": "NetSync", "version": "2.0",
+                "ok": true, "app": "NetSync", "version": "2.1",
                 "name": Host.current().localizedName ?? "Mac",
                 "folders": state?.folders.count ?? 0,
             ])
@@ -266,6 +275,12 @@ final class SwiftServer {
     private func folder(_ id: String?) -> Folder? {
         guard let id, let state else { return nil }
         return state.folders.first { $0.id == id && ($0.enabled ?? true) }
+    }
+
+    private func isLoopback(_ conn: NWConnection) -> Bool {
+        guard case let .hostPort(host, _) = conn.endpoint else { return false }
+        let text = "\(host)"
+        return text == "::1" || text == "localhost" || text.hasPrefix("127.")
     }
 
     /// 手机没装 App 时，用浏览器打开 http://<mac-ip>:8765/install 就能下载并配对。

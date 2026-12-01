@@ -27,6 +27,8 @@ public final class Config {
     public String host = "";
     public int port = 8765;
     public String token = "";
+    /** 非空表示跨网络模式，值为 Mac 端 tailcat 的 tc... 地址。 */
+    public String tunnel = "";
     public String deviceId = "";
     public String deviceName = "";
     public String computerName = "";
@@ -40,6 +42,7 @@ public final class Config {
         c.host = sp.getString("host", "");
         c.port = sp.getInt("port", 8765);
         c.token = sp.getString("token", "");
+        c.tunnel = sp.getString("tunnel", "");
         c.deviceId = sp.getString("deviceId", "");
         c.deviceName = systemDeviceName(ctx);
         c.computerName = sp.getString("computerName", "");   // 仅作离线时的上次已知名字
@@ -85,6 +88,7 @@ public final class Config {
                 .putString("host", host)
                 .putInt("port", port)
                 .putString("token", token)
+                .putString("tunnel", tunnel)
                 .putString("deviceId", deviceId)
                 .putString("deviceName", deviceName)
                 .putString("computerName", computerName)
@@ -122,7 +126,11 @@ public final class Config {
     }
 
     public boolean paired() {
-        return !host.isEmpty() && !token.isEmpty();
+        return !token.isEmpty() && (!host.isEmpty() || !tunnel.isEmpty());
+    }
+
+    public boolean isRemote() {
+        return tunnel != null && !tunnel.isEmpty();
     }
 
     public Pair pair(String folderId) {
@@ -130,7 +138,41 @@ public final class Config {
         return null;
     }
 
+    /** 记录一次性局域网配对；返回是否换了电脑（需要清空文件夹映射）。 */
+    public static boolean applyLan(Context ctx, String host, int port, String token) {
+        Config c = load(ctx);
+        boolean same = host.equals(c.host) && port == c.port
+                && token.equals(c.token) && !c.isRemote();
+        c.host = host;
+        c.port = port;
+        c.token = token;
+        c.tunnel = "";
+        if (!same) c.pairs.clear();
+        c.save(ctx);
+        return !same;
+    }
+
+    /** 记录跨网络配对；返回是否换了电脑（需要清空文件夹映射）。 */
+    public static boolean applyRemote(Context ctx, String tunnel, String token,
+                                      String name, int remotePort) {
+        Config c = load(ctx);
+        boolean same = tunnel.equals(c.tunnel) && token.equals(c.token);
+        c.tunnel = tunnel;
+        c.host = "127.0.0.1";
+        c.port = remotePort > 0 ? remotePort : 8765;
+        c.token = token;
+        if (name != null && !name.isEmpty()) c.computerName = name;
+        if (!same) c.pairs.clear();
+        c.save(ctx);
+        return !same;
+    }
+
     public String baseUrl() {
+        if (isRemote()) {
+            int local = TailcatTunnel.localPort();
+            if (local <= 0) local = 18765;   // 隧道尚未启动时的占位；请求前会先启动
+            return "http://127.0.0.1:" + local;
+        }
         String h = host.contains(":") ? "[" + host + "]" : host;
         return "http://" + h + ":" + port;
     }

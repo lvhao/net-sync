@@ -13,6 +13,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
+import java.net.Proxy;
 import java.net.URL;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
@@ -42,13 +43,19 @@ public class SyncClient {
     }
 
     private HttpURLConnection open(String path, String method) throws IOException {
+        if (cfg.isRemote()) {
+            // 第一次请求前拉起 tailcat；之后是空操作。
+            TailcatTunnel.ensureRunning(cfg.tunnel, cfg.port);
+        }
         URL url = new URL(cfg.baseUrl() + path);
-        HttpURLConnection c = (HttpURLConnection) url.openConnection();
+        // 直连 Mac 或本机 tailcat 转发端口，必须绕开系统 HTTP 代理
+        // （跨网络时 tailcat 子进程自己会用 HTTPS_PROXY）。
+        HttpURLConnection c = (HttpURLConnection) url.openConnection(Proxy.NO_PROXY);
         c.setRequestMethod(method);
         c.setRequestProperty("X-Sync-Token", cfg.token);
         c.setRequestProperty("X-Device-Id", cfg.deviceId);
         c.setRequestProperty("X-Device-Name", cfg.deviceName);
-        c.setConnectTimeout(8000);
+        c.setConnectTimeout(cfg.isRemote() ? 20000 : 8000);
         c.setReadTimeout(180000);
         return c;
     }

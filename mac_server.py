@@ -25,7 +25,7 @@ BASE = Path.home() / "Library/Application Support/NetSync"
 STATE_DIR = BASE
 CONFIG_FILE = STATE_DIR / "config.json"
 HASH_FILE = STATE_DIR / "hashes.json"
-APP_VERSION = "2.0"
+APP_VERSION = "2.1"
 
 DEFAULT_IGNORE = [
     ".git", ".git/**", ".smart-env", ".smart-env/**", ".netsync", ".netsync/**",
