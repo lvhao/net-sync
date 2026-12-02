@@ -1196,10 +1196,11 @@ final class MainWindowController: NSWindowController {
     private let addressLabel = NSTextField(labelWithString: "")
     private let qrView = NSImageView()
     private let copyButton = ActionButton("复制", tone: .quiet, target: nil, action: nil, size: 10)
-    private let remoteCheck = NSButton(checkboxWithTitle: "允许跨网直连",
-                                       target: nil, action: nil)
+    private let remoteSwitch = NSSwitch()
+    private let remoteLabel = NSTextField(labelWithString: "跨网直连")
     private let remoteDot = StatusDot()
-    private let remoteStatus = NSTextField(labelWithString: "仅同一 Wi-Fi")
+    private let remoteStatus = NSTextField(labelWithString: "未开启")
+    private let remoteHint = NSTextField(labelWithString: "手机不在同一 Wi-Fi 时也走加密隧道，\n打不通会自动经中继。")
 
     // 工作区
     private let headerStatus = Pill(text: "正在启动", color: Theme.muted, fill: Theme.cardSoft)
@@ -1384,10 +1385,9 @@ final class MainWindowController: NSWindowController {
 
         let scanTitle = label("手机扫码", size: 11.5, weight: .medium)
         scanTitle.alignment = .center
-        let scanHint = label("用 App 内扫码即配对。\n跨网直连 = 手机不在同一 Wi-Fi 时也走加密隧道，\n打不通会自动经中继。",
-                             size: 9.5, color: Theme.faint)
+        let scanHint = label("用 App 内扫码即配对。", size: 9.5, color: Theme.faint)
         scanHint.alignment = .center
-        scanHint.maximumNumberOfLines = 3
+        scanHint.maximumNumberOfLines = 1
         scanHint.lineBreakMode = .byWordWrapping
 
         let panelDivider = NSView()
@@ -1397,11 +1397,14 @@ final class MainWindowController: NSWindowController {
         panelDivider.heightAnchor.constraint(equalToConstant: 1).isActive = true
         panelDivider.widthAnchor.constraint(equalToConstant: 252).isActive = true
 
-        remoteCheck.target = self
-        remoteCheck.action = #selector(toggleRemote)
-        remoteCheck.font = Theme.sans(10.5)
-        remoteCheck.contentTintColor = Theme.muted
-        remoteCheck.translatesAutoresizingMaskIntoConstraints = false
+        remoteLabel.font = Theme.sans(10.5, .medium)
+        remoteLabel.textColor = Theme.inkSoft
+        remoteLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        remoteSwitch.target = self
+        remoteSwitch.action = #selector(toggleRemote)
+        remoteSwitch.controlSize = .small
+        remoteSwitch.translatesAutoresizingMaskIntoConstraints = false
 
         remoteStatus.font = Theme.sans(9.5)
         remoteStatus.textColor = Theme.faint
@@ -1410,19 +1413,29 @@ final class MainWindowController: NSWindowController {
         remoteStatus.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         remoteStatus.translatesAutoresizingMaskIntoConstraints = false
 
-        let remoteRow = hstack([remoteCheck, NSView(), remoteDot, remoteStatus], spacing: 5)
+        let remoteRow = hstack([remoteLabel, NSView(), remoteDot, remoteStatus, remoteSwitch],
+                               spacing: 5)
         remoteRow.widthAnchor.constraint(equalToConstant: 252).isActive = true
 
-        let qrInner = vstack([qrView, scanTitle, scanHint, panelDivider, remoteRow],
+        remoteHint.font = Theme.sans(9.5)
+        remoteHint.textColor = Theme.faint
+        remoteHint.maximumNumberOfLines = 2
+        remoteHint.lineBreakMode = .byWordWrapping
+        remoteHint.translatesAutoresizingMaskIntoConstraints = false
+
+        let qrInner = vstack([qrView, scanTitle, scanHint, panelDivider, remoteRow, remoteHint],
                              spacing: 8, alignment: .centerX)
         qrInner.setCustomSpacing(8, after: qrView)
-        qrInner.setCustomSpacing(6, after: scanTitle)
-        qrInner.setCustomSpacing(10, after: scanHint)
+        qrInner.setCustomSpacing(5, after: scanTitle)
+        qrInner.setCustomSpacing(11, after: scanHint)
         qrInner.setCustomSpacing(10, after: panelDivider)
+        qrInner.setCustomSpacing(5, after: remoteRow)
         let pairPanel = Panel(qrInner, padding: 14, radius: 14)
         pairPanel.setContentHuggingPriority(.required, for: .vertical)
         pairPanel.setContentCompressionResistancePriority(.required, for: .vertical)
-        pairPanel.heightAnchor.constraint(equalToConstant: 322).isActive = true
+        pairPanel.heightAnchor.constraint(equalToConstant: 330).isActive = true
+        remoteHint.widthAnchor.constraint(equalToConstant: 252).isActive = true
+        remoteHint.alignment = .left
 
         let steps = vstack([
             stepLine("1", "扫码，自动完成配对"),
@@ -1576,30 +1589,28 @@ final class MainWindowController: NSWindowController {
         let port = state?.port ?? 8765
         addressLabel.stringValue = "\(ip):\(port)"
         let remoteOn = state?.remote == true
-        remoteCheck.state = remoteOn ? .on : .off
-        remoteCheck.isEnabled = TailcatTunnel.shared.binaryURL != nil
+        remoteSwitch.state = remoteOn ? .on : .off
+        remoteSwitch.isEnabled = TailcatTunnel.shared.binaryURL != nil
         var remoteColor = Theme.faint
-        var remoteText = remoteOn ? "正在建立跨网直连…" : "仅同一 Wi-Fi"
+        var remoteText = "未开启"
         var remoteTip: String?
-        switch TailcatTunnel.shared.status {
-        case .unavailable:
-            remoteText = "未内置 tailcat"
-        case .off:
-            remoteText = "仅同一 Wi-Fi"
-        case .starting:
-            remoteText = "正在建立跨网直连…"
-            remoteColor = Theme.amber
-        case .ready:
-            remoteText = "跨网直连已就绪"
-            remoteColor = Theme.ok
-        case .failed(let message):
-            remoteText = "跨网直连失败"
-            remoteColor = Theme.danger
-            remoteTip = message
-        }
-        if !remoteOn {
-            remoteText = "仅同一 Wi-Fi"
-            remoteColor = Theme.faint
+        if TailcatTunnel.shared.binaryURL == nil {
+            remoteText = "不可用"
+        } else if remoteOn {
+            switch TailcatTunnel.shared.status {
+            case .unavailable:
+                remoteText = "不可用"
+            case .off, .starting:
+                remoteText = "正在建立…"
+                remoteColor = Theme.amber
+            case .ready:
+                remoteText = "已就绪"
+                remoteColor = Theme.ok
+            case .failed(let message):
+                remoteText = "建立失败"
+                remoteColor = Theme.danger
+                remoteTip = message
+            }
         }
         remoteDot.tint(remoteColor)
         remoteStatus.stringValue = remoteText
@@ -1672,7 +1683,7 @@ final class MainWindowController: NSWindowController {
         }
     }
 
-    @objc private func toggleRemote(_ sender: NSButton) {
+    @objc private func toggleRemote(_ sender: NSSwitch) {
         let enabled = sender.state == .on
         guard var s = state else {
             sender.state = enabled ? .off : .on
