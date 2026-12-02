@@ -5,7 +5,7 @@
 <h1 align="center">NetSync · 内网同步</h1>
 
 <p align="center">
-  Mac ↔ Android 在同一个 Wi-Fi 下直接互传文件 —— 不经过云服务，不需要账号，不装服务器。<br>
+  Mac ↔ Android / iOS 在同一个 Wi-Fi 下直接互传文件 —— 不经过云服务，不需要账号，不装服务器。<br>
   不在同一个网络时，可以开启可选的跨网络加密隧道（实验性）。
 </p>
 
@@ -13,11 +13,12 @@
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue.svg"></a>
   <img alt="macOS 12+" src="https://img.shields.io/badge/macOS-12%2B-black">
   <img alt="Android 8.0+" src="https://img.shields.io/badge/Android-8.0%2B-3ddc84">
+  <img alt="iOS 17+" src="https://img.shields.io/badge/iOS-17%2B-000000">
   <img alt="跨网络：实验性" src="https://img.shields.io/badge/%E8%B7%A8%E7%BD%91%E7%BB%9C-%E5%AE%9E%E9%AA%8C%E6%80%A7-C77700">
 </p>
 
-Local-first file sync between macOS and Android over your LAN, with an optional
-WireGuard-based tunnel for when the two devices aren't on the same network.
+Local-first file sync between macOS and Android / iOS over your LAN, with an
+optional WireGuard-based tunnel for when the two devices aren't on the same network.
 
 ---
 
@@ -31,9 +32,9 @@ NetSync 默认只做一件事：**在你自己的局域网里，把两个文件�
 
 - **局域网直连**：Mac 端内嵌 HTTP 服务，手机直连电脑，不经过任何第三方
 - **跨网络（实验性）**：手机不在同一 Wi-Fi 时，通过 [tailcat](https://github.com/tailscale/tailcat) 的 WireGuard 数据平面连接；能打洞就直连，打不通自动经 DERP 中继
-- **一个二维码**：同时承担「下载 Android App」和「配对」；打开「跨网直连」开关后，同一个二维码会自动带上隧道地址
+- **一个二维码**：同时承担「下载 App」和「配对」；打开「跨网直连」开关后，同一个二维码会自动带上隧道地址
 - **自动选路**：手机先试局域网直连，不通再自动走加密隧道，回到同一 Wi-Fi 又自动切回直连
-- **自动同步**：手机 App 回到前台立即同步一次，之后每 60 秒一次；也可以手动点「立即同步」
+- **自动同步**：回到前台立即同步；Android 之后每 60 秒一次，iOS 也可以下拉刷新或点「立即同步」
 - **双向同步**：新增 / 修改 / 删除都会同步；两边同时修改时保留较新的一份，另一份存为冲突副本
 - **多文件夹**：Mac 端可添加任意多个目录，手机上为每个目录选择本地位置
 - **设备管理**：同步拓扑图实时显示在线 / 离线，可单独暂停某台手机的同步
@@ -48,11 +49,11 @@ NetSync 默认只做一件事：**在你自己的局域网里，把两个文件�
 ## 工作方式
 
 ```text
-┌──────────────┐        HTTP :8765         ┌──────────────────────────┐
-│ Android App  │  ⇄  X-Sync-Token 鉴权  ⇄  │ macOS App（内嵌服务）     │
-│ Java + ZXing │                            │ Swift / AppKit           │
-└──────────────┘                            │  └─ 直接读写本地文件夹    │
-                                            └──────────────────────────┘
+┌────────────────┐       HTTP :8765         ┌──────────────────────────┐
+│ Android / iOS  │  ⇄  X-Sync-Token 鉴权  ⇄  │ macOS App（内嵌服务）     │
+│ App            │                            │ Swift / AppKit           │
+└────────────────┘                            │  └─ 直接读写本地文件夹    │
+                                              └──────────────────────────┘
 ```
 
 - Mac 端启动后监听 `8765`，生成随机配对令牌；手机扫码拿到 `host + port + token`
@@ -73,7 +74,7 @@ NetSync 默认只做一件事：**在你自己的局域网里，把两个文件�
 ```
 
 - Mac 端打开「跨网直连」开关后生成一个固定的 `tc...` 设备地址（内含 WireGuard 预共享密钥）
-- 手机端保存地址和配对令牌，本地起 `tailcat forward`，把 `127.0.0.1` 的随机端口转发到 Mac 的同步端口
+- 手机端保存地址和配对令牌，在 App 内起一条到 Mac 同步端口的隧道（Android 用 `tailcat forward` 子进程，iOS 用 TailcatKit 进程内连接）
 - 隧道优先尝试 UDP 打洞直连；打不通时经 Tailscale 的公共 DERP 中继（限速、节点在海外）
 - 不需要 Tailscale 账号，也不修改系统路由或 DNS
 
@@ -130,16 +131,33 @@ cp android/app/build/outputs/apk/debug/app-debug.apk out/netsync.apk
 
 > `android/local.properties` 是本机 SDK 路径，已被 gitignore；Android Studio 会自动生成。
 
-### 3. 配对
+### 3. 构建 iOS 端
+
+需要 Xcode 16+、Go 和 [XcodeGen](https://github.com/yonaskolb/XcodeGen)。iOS 端的跨网络组件通过
+TailcatKit 在进程内运行，构建前要先编译它的静态库：
+
+```bash
+brew install go xcodegen
+cd ios
+./scripts/setup.sh      # 拉取 tailcat v0.8.0、编译 CTailcat.xcframework、生成 Xcode 工程
+open NetSync.xcodeproj
+```
+
+在 Xcode 里选一个 iPhone 运行即可（真机需要选自己的开发者账号签名）。iOS 端要求 iOS 17+；
+模拟器没有相机，可以用「粘贴配对链接」完成配对。
+
+> iOS 端是首版：同步只在 App 前台进行，不做后台常驻。
+
+### 4. 配对
 
 1. Mac 上打开 NetSync，窗口左侧出现二维码
-2. 手机安装 APK（扫同一个二维码可直接下载，也可以手动安装）
+2. 手机安装 App（Android 可扫同一个二维码下载 APK；iOS 用 Xcode 构建安装）
 3. 手机点「扫码添加电脑」，扫 Mac 窗口里的二维码
 4. 给每个文件夹选择手机上的目标目录
 
 完成。之后手机回到前台会自动同步。
 
-### 4. 跨网直连（可选）
+### 5. 跨网直连（可选）
 
 手机不在同一个 Wi-Fi 时：
 
@@ -229,6 +247,10 @@ net-sync/
 ├── android/                # Android 客户端（Java + ZXing 扫码）
 │   ├── app/src/main/java/com/lvhao/netsync/
 │   └── fetch-tailcat.sh    # 下载并校验 tailcat Android 组件
+├── ios/                    # iOS 客户端（SwiftUI + TailcatKit）
+│   ├── NetSync/            # App 源码
+│   ├── Vendor/tailcat/     # setup.sh 拉取的 tailcat（gitignore）
+│   └── scripts/setup.sh    # 编译 XCFramework 并生成 Xcode 工程
 ├── licenses/               # 第三方许可证
 ├── mac_server.py           # 命令行版服务
 ├── mac_gui.py              # 旧版 Python GUI（保留参考）
@@ -241,12 +263,13 @@ net-sync/
 
 ## 已知限制
 
-- 默认局域网直连；跨网络是实验性功能，依赖 Tailscale 的公共 DERP 中继，速度取决于网络，且仅 arm64 Android 可用
-- 跨网络需要 Mac 构建时内置 tailcat，手机 APK 需要执行过 `./android/fetch-tailcat.sh`
-- 手机端是轮询同步（前台每 60 秒），不是实时监听
+- 默认局域网直连；跨网络是实验性功能，依赖 Tailscale 的公共 DERP 中继，速度取决于网络，Android 端仅 arm64 可用
+- 跨网络需要 Mac 构建时内置 tailcat；Android APK 需要执行过 `./android/fetch-tailcat.sh`，iOS 需要先运行 `ios/scripts/setup.sh`
+- 手机端是轮询同步（前台每 60 秒），不是实时监听；iOS 端首版只在前台同步
 - 按整文件传输，没有块级增量
 - 数据库文件（`*.db` / `*.sqlite`）默认跳过，避免同步到写入中的状态
-- 只有 macOS + Android，没有 iOS / Windows 客户端
+- 仓库不提供现成的 iOS 安装包，需要自己用 Xcode 构建
+- 没有 Windows 客户端
 - 个人项目，接口和界面都可能变
 
 ## License
