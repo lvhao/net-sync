@@ -1199,7 +1199,7 @@ final class MainWindowController: NSWindowController {
     private let remoteSwitch = NSSwitch()
     private let remoteLabel = NSTextField(labelWithString: "跨网直连")
     private let remoteDot = StatusDot()
-    private let remoteStatus = NSTextField(labelWithString: "未开启")
+    private let remoteStatus = NSTextField(labelWithString: "默认同一 Wi-Fi")
     private let remoteHint = NSTextField(labelWithString: "手机不在同一 Wi-Fi 时也走加密隧道，\n打不通会自动经中继。")
 
     // 工作区
@@ -1592,7 +1592,7 @@ final class MainWindowController: NSWindowController {
         remoteSwitch.state = remoteOn ? .on : .off
         remoteSwitch.isEnabled = TailcatTunnel.shared.binaryURL != nil
         var remoteColor = Theme.faint
-        var remoteText = "未开启"
+        var remoteText = "默认同一 Wi-Fi"
         var remoteTip: String?
         if TailcatTunnel.shared.binaryURL == nil {
             remoteText = "不可用"
