@@ -25,6 +25,15 @@ open NetSync.xcodeproj
 
 首次运行在 Xcode 的 **Signing & Capabilities** 里选择你的开发团队，然后选 iPhone 运行。
 
+## Beta 安装包
+
+[Releases](https://github.com/lvhao/net-sync/releases/tag/ios-v0.1.0-beta.1) 里有 `0.1.0-beta.1` 的未签名 IPA。
+
+未签名 IPA 不能直接安装，需要用自己的 Apple ID 重签：
+
+- 用 AltStore / Sideloadly 等工具自签安装（免费 Apple ID 有效期 7 天）
+- 或者直接用 Xcode 打开本工程，选择自己的 Team 运行到手机
+
 ## 使用
 
 1. Mac 上打开 NetSync，手机与 Mac 在同一 Wi-Fi。

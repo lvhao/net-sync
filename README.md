@@ -146,6 +146,9 @@ open NetSync.xcodeproj
 在 Xcode 里选一个 iPhone 运行即可（真机需要选自己的开发者账号签名）。iOS 端要求 iOS 17+；
 模拟器没有相机，可以用「粘贴配对链接」完成配对。
 
+也可以直接下载 [Releases](https://github.com/lvhao/net-sync/releases) 里的未签名 beta IPA，
+用 AltStore / Sideloadly 自签安装。未签名包不能直接安装，免费 Apple ID 签名的有效期是 7 天。
+
 > iOS 端是首版：同步只在 App 前台进行，不做后台常驻。
 
 ### 4. 配对
@@ -268,7 +271,7 @@ net-sync/
 - 手机端是轮询同步（前台每 60 秒），不是实时监听；iOS 端首版只在前台同步
 - 按整文件传输，没有块级增量
 - 数据库文件（`*.db` / `*.sqlite`）默认跳过，避免同步到写入中的状态
-- 仓库不提供现成的 iOS 安装包，需要自己用 Xcode 构建
+- iOS beta 以未签名 IPA 发布，需要自签安装；正式 TestFlight 分发需要 Apple Developer 账号
 - 没有 Windows 客户端
 - 个人项目，接口和界面都可能变
 
