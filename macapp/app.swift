@@ -23,7 +23,7 @@ struct SyncState: Codable {
     var peers: [String: Peer]
     /// 被 Mac 端暂停同步的设备（按 device id）
     var paused: [String: Bool]?
-    /// 是否开启跨网络访问（tailcat 隧道）
+    /// 是否允许跨网直连（tailcat 隧道）
     var remote: Bool?
 }
 
@@ -141,6 +141,22 @@ func lanIP() -> String {
         }
     }
     return address
+}
+
+/// 一套配对信息同时包含局域网地址和（开启时的）跨网络地址。
+func makePairingPayload(token: String, host: String, port: Int, name: String) -> String {
+    guard !token.isEmpty, !host.isEmpty else { return "" }
+    var object: [String: Any] = [
+        "v": 4, "app": "NetSync", "name": name,
+        "host": host, "port": port, "token": token,
+    ]
+    if let tc = TailcatTunnel.shared.currentAddress {
+        object["tc"] = tc
+        object["remotePort"] = port
+    }
+    guard let data = try? JSONSerialization.data(withJSONObject: object,
+                                                 options: [.sortedKeys]) else { return "" }
+    return String(data: data, encoding: .utf8) ?? ""
 }
 
 func qrImage(_ text: String) -> NSImage? {
@@ -1180,15 +1196,17 @@ final class MainWindowController: NSWindowController {
     private let addressLabel = NSTextField(labelWithString: "")
     private let qrView = NSImageView()
     private let copyButton = ActionButton("复制", tone: .quiet, target: nil, action: nil, size: 10)
-    private let remoteButton = ActionButton("跨网络访问", tone: .secondary,
-                                            target: nil, action: nil, icon: "network", size: 10)
-    private var remoteSheet: RemoteSheetController?
+    private let remoteCheck = NSButton(checkboxWithTitle: "允许跨网直连",
+                                       target: nil, action: nil)
+    private let remoteDot = StatusDot()
+    private let remoteStatus = NSTextField(labelWithString: "仅同一 Wi-Fi")
 
     // 工作区
     private let headerStatus = Pill(text: "正在启动", color: Theme.muted, fill: Theme.cardSoft)
 
     private var map: SyncMapView?
     private var servedSignature = ""
+    private var qrContentCache = ""
 
     convenience init() {
         let window = NSWindow(
@@ -1353,39 +1371,64 @@ final class MainWindowController: NSWindowController {
         let brand = hstack([logoBox, vstack([name, tag], spacing: 1), NSView()], spacing: 11,
                            alignment: .centerY)
 
-        // 唯一的二维码：扫码后进入配对/安装落地页
+        // 唯一的二维码：扫码后进入配对/安装落地页；跨网络也复用这一套配对
         qrView.imageScaling = .scaleProportionallyUpOrDown
         qrView.wantsLayer = true
         qrView.layer?.magnificationFilter = .nearest
         qrView.layer?.minificationFilter = .nearest
         qrView.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([
-            qrView.widthAnchor.constraint(equalToConstant: 178),
-            qrView.heightAnchor.constraint(equalToConstant: 178),
+            qrView.widthAnchor.constraint(equalToConstant: 184),
+            qrView.heightAnchor.constraint(equalToConstant: 184),
         ])
 
         let scanTitle = label("手机扫码", size: 11.5, weight: .medium)
         scanTitle.alignment = .center
-        let scanHint = label("已安装会直接打开并配对\n没装的话先下载安装包", size: 9.5, color: Theme.faint)
+        let scanHint = label("用 App 内扫码即配对。\n跨网直连 = 手机不在同一 Wi-Fi 时也走加密隧道，\n打不通会自动经中继。",
+                             size: 9.5, color: Theme.faint)
         scanHint.alignment = .center
-        scanHint.maximumNumberOfLines = 2
+        scanHint.maximumNumberOfLines = 3
         scanHint.lineBreakMode = .byWordWrapping
 
-        let qrInner = vstack([qrView, scanTitle, scanHint], spacing: 8, alignment: .centerX)
-        qrInner.setCustomSpacing(10, after: qrView)
+        let panelDivider = NSView()
+        panelDivider.wantsLayer = true
+        panelDivider.layer?.backgroundColor = Theme.line.cgColor
+        panelDivider.translatesAutoresizingMaskIntoConstraints = false
+        panelDivider.heightAnchor.constraint(equalToConstant: 1).isActive = true
+        panelDivider.widthAnchor.constraint(equalToConstant: 252).isActive = true
+
+        remoteCheck.target = self
+        remoteCheck.action = #selector(toggleRemote)
+        remoteCheck.font = Theme.sans(10.5)
+        remoteCheck.contentTintColor = Theme.muted
+        remoteCheck.translatesAutoresizingMaskIntoConstraints = false
+
+        remoteStatus.font = Theme.sans(9.5)
+        remoteStatus.textColor = Theme.faint
+        remoteStatus.maximumNumberOfLines = 1
+        remoteStatus.lineBreakMode = .byTruncatingTail
+        remoteStatus.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        remoteStatus.translatesAutoresizingMaskIntoConstraints = false
+
+        let remoteRow = hstack([remoteCheck, NSView(), remoteDot, remoteStatus], spacing: 5)
+        remoteRow.widthAnchor.constraint(equalToConstant: 252).isActive = true
+
+        let qrInner = vstack([qrView, scanTitle, scanHint, panelDivider, remoteRow],
+                             spacing: 8, alignment: .centerX)
+        qrInner.setCustomSpacing(8, after: qrView)
+        qrInner.setCustomSpacing(6, after: scanTitle)
+        qrInner.setCustomSpacing(10, after: scanHint)
+        qrInner.setCustomSpacing(10, after: panelDivider)
         let pairPanel = Panel(qrInner, padding: 14, radius: 14)
         pairPanel.setContentHuggingPriority(.required, for: .vertical)
         pairPanel.setContentCompressionResistancePriority(.required, for: .vertical)
-        pairPanel.heightAnchor.constraint(equalToConstant: 268).isActive = true
+        pairPanel.heightAnchor.constraint(equalToConstant: 322).isActive = true
 
         let steps = vstack([
-            stepLine("1", "手机与电脑连同一个 Wi-Fi"),
-            stepLine("2", "扫码 → 打开 App 完成配对"),
+            stepLine("1", "扫码，自动完成配对"),
+            stepLine("2", "同一 Wi-Fi 直连，跨网自动加密"),
             stepLine("3", "保持窗口打开，自动同步"),
         ], spacing: 9)
-
-        remoteButton.target = self
-        remoteButton.action = #selector(openRemoteSheet)
 
         addressLabel.font = Theme.mono(9.5)
         addressLabel.textColor = Theme.faint
@@ -1413,13 +1456,12 @@ final class MainWindowController: NSWindowController {
         spacer.heightAnchor.constraint(greaterThanOrEqualToConstant: 6).isActive = true
 
         // 内容自上而下自然排列，多余空白只落在间隔器上
-        let stack = vstack([brand, pairPanel, steps, remoteButton, spacer, divider, addressRow, privacy],
+        let stack = vstack([brand, pairPanel, steps, spacer, divider, addressRow, privacy],
                            spacing: 16)
         stack.setContentHuggingPriority(.required, for: .vertical)
         stack.setCustomSpacing(22, after: brand)
         stack.setCustomSpacing(14, after: pairPanel)
-        stack.setCustomSpacing(12, after: steps)
-        stack.setCustomSpacing(6, after: remoteButton)
+        stack.setCustomSpacing(18, after: steps)
         stack.setCustomSpacing(18, after: divider)
         stack.setCustomSpacing(12, after: addressRow)
         sidebar.addSubview(stack)
@@ -1533,7 +1575,37 @@ final class MainWindowController: NSWindowController {
 
         let port = state?.port ?? 8765
         addressLabel.stringValue = "\(ip):\(port)"
-        remoteButton.setTitle(TailcatTunnel.shared.isEnabled ? "跨网络 · 已开启" : "跨网络访问")
+        let remoteOn = state?.remote == true
+        remoteCheck.state = remoteOn ? .on : .off
+        remoteCheck.isEnabled = TailcatTunnel.shared.binaryURL != nil
+        var remoteColor = Theme.faint
+        var remoteText = remoteOn ? "正在建立跨网直连…" : "仅同一 Wi-Fi"
+        var remoteTip: String?
+        switch TailcatTunnel.shared.status {
+        case .unavailable:
+            remoteText = "未内置 tailcat"
+        case .off:
+            remoteText = "仅同一 Wi-Fi"
+        case .starting:
+            remoteText = "正在建立跨网直连…"
+            remoteColor = Theme.amber
+        case .ready:
+            remoteText = "跨网直连已就绪"
+            remoteColor = Theme.ok
+        case .failed(let message):
+            remoteText = "跨网直连失败"
+            remoteColor = Theme.danger
+            remoteTip = message
+        }
+        if !remoteOn {
+            remoteText = "仅同一 Wi-Fi"
+            remoteColor = Theme.faint
+        }
+        remoteDot.tint(remoteColor)
+        remoteStatus.stringValue = remoteText
+        remoteStatus.textColor = remoteColor == Theme.faint ? Theme.faint : remoteColor
+        remoteStatus.toolTip = remoteTip
+        refreshQR()
 
         if running {
             let waiting = !peers.isEmpty && online.isEmpty
@@ -1564,10 +1636,30 @@ final class MainWindowController: NSWindowController {
         map.needsDisplay = true
     }
 
+    private func qrContent(_ s: SyncState) -> String {
+        var components = URLComponents()
+        components.scheme = "http"
+        components.host = ip
+        components.port = s.port
+        components.path = "/pair"
+        var items = [
+            URLQueryItem(name: "token", value: s.token),
+            URLQueryItem(name: "port", value: "\(s.port)"),
+            URLQueryItem(name: "name", value: Host.current().localizedName ?? "Mac"),
+        ]
+        if s.remote == true, let tc = TailcatTunnel.shared.currentAddress {
+            items.append(URLQueryItem(name: "tc", value: tc))
+        }
+        components.queryItems = items
+        return components.string ?? "http://\(ip):\(s.port)/pair"
+    }
+
     private func refreshQR() {
         guard let s = state else { return }
-        // 一个码搞定：落地页里可打开 App 配对，也可下载安装
-        qrView.image = qrImage("http://\(ip):\(s.port)/pair")
+        let content = qrContent(s)
+        guard content != qrContentCache else { return }
+        qrContentCache = content
+        qrView.image = qrImage(content)
     }
 
     // -- 动作
@@ -1580,8 +1672,14 @@ final class MainWindowController: NSWindowController {
         }
     }
 
-    @objc private func openRemoteSheet() {
+    @objc private func toggleRemote(_ sender: NSButton) {
+        let enabled = sender.state == .on
+        guard var s = state else {
+            sender.state = enabled ? .off : .on
+            return
+        }
         guard TailcatTunnel.shared.binaryURL != nil else {
+            sender.state = .off
             let alert = NSAlert()
             alert.messageText = "未内置跨网络组件"
             alert.informativeText = "构建前先安装 tailcat：\nbrew install tailcat\n然后重新运行 ./build-mac.sh。"
@@ -1589,30 +1687,10 @@ final class MainWindowController: NSWindowController {
             alert.runModal()
             return
         }
-        guard let window else { return }
-        if let existing = remoteSheet, let sheetWindow = existing.window,
-           sheetWindow.isVisible {
-            sheetWindow.makeKeyAndOrderFront(nil)
-            return
-        }
-        let sheet = RemoteSheetController(
-            getPairing: { [weak self] in
-                (self?.state?.token ?? "",
-                 Host.current().localizedName ?? "Mac",
-                 self?.state?.port ?? 8765)
-            },
-            setEnabled: { [weak self] enabled in self?.setRemoteEnabled(enabled) })
-        sheet.onClose = { [weak self] in self?.remoteSheet = nil }
-        remoteSheet = sheet
-        sheet.present(on: window)
-    }
-
-    private func setRemoteEnabled(_ enabled: Bool) {
-        guard var state else { return }
-        state.remote = enabled
-        saveState(state)
-        self.state = state
-        TailcatTunnel.shared.setEnabled(enabled, port: UInt16(state.port))
+        s.remote = enabled
+        saveState(s)
+        state = s
+        TailcatTunnel.shared.setEnabled(enabled, port: UInt16(s.port))
         reload(force: true)
     }
 

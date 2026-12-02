@@ -2,7 +2,6 @@ package com.lvhao.netsync;
 
 import android.Manifest;
 import android.app.Activity;
-import android.app.AlertDialog;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.net.Uri;
@@ -12,19 +11,13 @@ import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.Settings;
-import android.view.Gravity;
 import android.view.LayoutInflater;
 import android.view.View;
-import android.view.ViewGroup;
 import android.widget.Button;
-import android.widget.EditText;
-import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.TextView;
 import android.widget.Toast;
-
-import org.json.JSONObject;
 
 import java.io.File;
 import java.util.ArrayList;
@@ -40,7 +33,6 @@ public class MainActivity extends Activity {
     private View linkOnline, statusDot;
     private LinearLayout folderList;
     private Button scanBtn, syncBtn;
-    private TextView pasteBtn;
     private ProgressBar progress;
     private final Handler ui = new Handler(Looper.getMainLooper());
     private TextView noticeView;
@@ -94,10 +86,8 @@ public class MainActivity extends Activity {
         progress = findViewById(R.id.progress);
         scanBtn = findViewById(R.id.scan);
         syncBtn = findViewById(R.id.sync);
-        pasteBtn = findViewById(R.id.paste);
 
         scanBtn.setOnClickListener(v -> ScanActivity.start(this, 11));
-        pasteBtn.setOnClickListener(v -> showPasteDialog());
         syncBtn.setOnClickListener(v -> syncAll());
         ui.postDelayed(autoTick, AUTO_INTERVAL_MS);
         ensureStorageAccess();
@@ -130,6 +120,7 @@ public class MainActivity extends Activity {
         super.onActivityResult(code, result, data);
         if (code == 11 && result == RESULT_OK) {
             cfg = Config.load(this);
+            resetForNewComputer();
             loadFolders();
             ensureStorageAccess();
         }
@@ -250,65 +241,7 @@ public class MainActivity extends Activity {
         ui.postDelayed(hideNotice, 5200);
     }
 
-    // ------------------------------------------------------------ 粘贴配对
-
-    private void showPasteDialog() {
-        final EditText input = new EditText(this);
-        input.setHint("粘贴 Mac「跨网络访问」里复制的配对信息");
-        input.setTextSize(12);
-        input.setMinLines(3);
-        input.setGravity(Gravity.TOP | Gravity.START);
-        int pad = Math.round(20 * getResources().getDisplayMetrics().density);
-        FrameLayout box = new FrameLayout(this);
-        box.setPadding(pad, pad / 2, pad, 0);
-        box.addView(input, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        new AlertDialog.Builder(this)
-                .setTitle("粘贴配对信息")
-                .setView(box)
-                .setNegativeButton("取消", null)
-                .setPositiveButton("连接", (dialog, which) ->
-                        acceptPairingText(input.getText().toString()))
-                .show();
-    }
-
-    private void acceptPairingText(String raw) {
-        String text = raw == null ? "" : raw.trim();
-        try {
-            JSONObject o = new JSONObject(text);
-            String token = o.optString("token", "");
-            String tunnel = o.optString("tc", "");
-            if (!tunnel.isEmpty()) {
-                if (token.isEmpty()) {
-                    toast("配对信息不完整");
-                    return;
-                }
-                if (!TailcatTunnel.isSupported()) {
-                    toast("此安装包不含跨网络组件（需要 arm64）");
-                    return;
-                }
-                Config.applyRemote(this, tunnel, token, o.optString("name", "电脑"),
-                        o.optInt("port", 8765));
-                cfg = Config.load(this);
-                resetForNewComputer();
-                note("已保存跨网络配对，正在建立隧道…", R.color.ok);
-                loadFolders();
-                return;
-            }
-            String host = o.optString("host", "");
-            if (host.isEmpty() || token.isEmpty()) {
-                toast("配对信息不完整");
-                return;
-            }
-            Config.applyLan(this, host, o.optInt("port", 8765), token);
-            new Thread(TailcatTunnel::stop).start();
-            cfg = Config.load(this);
-            resetForNewComputer();
-            loadFolders();
-        } catch (Exception e) {
-            toast("无法识别这段配对信息");
-        }
-    }
+    // ------------------------------------------------------------ 配对结果
 
     private void resetForNewComputer() {
         connected = false;
@@ -322,16 +255,15 @@ public class MainActivity extends Activity {
 
     private void render() {
         boolean paired = cfg.paired();
-        boolean remote = cfg.isRemote();
+        boolean remoteNow = SyncClient.isRemoteActive();
         if (!paired) {
-            status.setText("扫描电脑上的二维码，或粘贴配对信息");
+            status.setText("扫描电脑上的二维码，一步完成配对");
         } else if (!connected) {
             status.setText(pausedHint ? "电脑端已暂停这台设备的同步"
-                    : (remote ? "已配对 · 正在建立加密隧道…"
-                              : "已配对 · 正在寻找 " + cfg.host));
+                                      : "已配对 · 正在连接电脑…");
         } else {
-            status.setText(remote ? "加密隧道已建立 · 文件自动同步"
-                                  : "直连已建立 · 文件在这台手机和电脑之间自动同步");
+            status.setText(remoteNow ? "加密隧道已建立 · 文件自动同步"
+                                     : "直连已建立 · 文件在这台手机和电脑之间自动同步");
         }
 
         computerNameView.setText(connected && !computerName.isEmpty()
@@ -339,12 +271,11 @@ public class MainActivity extends Activity {
                 : (cfg.computerName.isEmpty() ? "电脑" : cfg.computerName));
         phoneName.setText(cfg.deviceName.isEmpty() ? "这台手机" : cfg.deviceName);
         computerSub.setText(paired
-                ? (connected ? (remote ? "跨网络 · 已加密" : cfg.host)
-                             : (remote ? "远程 · 等待隧道" : "未找到设备"))
+                ? (connected ? (remoteNow ? "跨网络 · 已加密" : cfg.host) : "未找到设备")
                 : "等待配对");
         phoneSub.setText(paired ? (connected ? "已连接" : "已配对 · 离线") : "未配对");
         statusDot.setBackgroundResource(connected ? R.drawable.dot_online : R.drawable.dot_offline);
-        linkLabel.setText(paired && connected ? (remote ? "跨网络" : "直连")
+        linkLabel.setText(paired && connected ? (remoteNow ? "跨网络" : "直连")
                                               : (paired ? "离线" : "未连接"));
         linkOnline.setBackgroundColor(color(paired && connected ? R.color.faint : R.color.line));
 
@@ -352,10 +283,8 @@ public class MainActivity extends Activity {
         findViewById(R.id.empty).setVisibility(remoteFolders.isEmpty() ? View.VISIBLE : View.GONE);
         if (remoteFolders.isEmpty()) {
             emptyTitle.setText(paired ? "还没有读取到文件夹" : "还没有配对过电脑");
-            emptyHint.setText(paired
-                    ? (remote ? "确认电脑上的「内网同步」已打开，且已开启跨网络访问"
-                              : "确认电脑上的「内网同步」已打开")
-                    : "点上方按钮扫描 Mac 二维码，或粘贴配对信息");
+            emptyHint.setText(paired ? "确认电脑上的「内网同步」已打开"
+                                     : "点上方按钮扫描 Mac 上的二维码");
         }
 
         folderList.removeAllViews();
@@ -407,7 +336,7 @@ public class MainActivity extends Activity {
         syncBtn.setEnabled(allReady && !syncing);
         syncBtn.setText(syncing ? "正在同步…" : "立即同步");
         syncBtn.setVisibility(paired && !remoteFolders.isEmpty() ? View.VISIBLE : View.GONE);
-        scanBtn.setText(paired ? "重新扫码配对" : "扫码添加电脑");
+        scanBtn.setText(paired ? "重新配对" : "扫码添加电脑");
     }
 
     /** 打开 App、回到前台、连上电脑时自动同步，无需手动点。 */

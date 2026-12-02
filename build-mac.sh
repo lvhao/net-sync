@@ -41,8 +41,7 @@ if [ -f out/netsync.apk ]; then
 fi
 
 swiftc -O -o "$APP/Contents/MacOS/NetSync" \
-  macapp/main.swift macapp/app.swift macapp/server.swift \
-  macapp/tailcat.swift macapp/remote.swift
+  macapp/main.swift macapp/app.swift macapp/server.swift macapp/tailcat.swift
 
 # 嵌套的可执行文件必须先单独签名，再签整个 App
 if [ -f "$APP/Contents/Resources/bin/tailcat" ]; then

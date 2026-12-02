@@ -163,11 +163,16 @@ final class SwiftServer {
         // 扫码落地页的配对信息（无令牌，凭局域网直连获取）
         if method == "GET", path == "/api/pair" {
             guard let s = state else { respond(conn, 500, json: ["error": "not ready"]); return }
-            respond(conn, 200, json: [
-                "app": "NetSync", "v": 2,
+            var payload: [String: Any] = [
+                "v": 4, "app": "NetSync",
                 "name": Host.current().localizedName ?? "Mac",
                 "host": lanIP(), "port": s.port, "token": s.token,
-            ])
+                "remotePort": s.port,
+            ]
+            if let tc = TailcatTunnel.shared.currentAddress {
+                payload["tc"] = tc
+            }
+            respond(conn, 200, json: payload)
             return
         }
         if method == "GET", path == "/install" || path == "/netsync.apk" {
@@ -307,7 +312,8 @@ final class SwiftServer {
             respond(conn, 500, json: ["error": "not ready"])
             return
         }
-        let payload = "{\"v\":2,\"app\":\"NetSync\",\"host\":\"\(lanIP())\",\"port\":\(s.port),\"token\":\"\(s.token)\"}"
+        let payload = makePairingPayload(token: s.token, host: lanIP(), port: s.port,
+                                         name: Host.current().localizedName ?? "Mac")
         let pairURL = "netsync://pair?data=" + (payload.addingPercentEncoding(
             withAllowedCharacters: .alphanumerics) ?? "")
         let esc = { (t: String) in
@@ -355,7 +361,8 @@ final class SwiftServer {
     private func servePair(_ conn: NWConnection, state s: SyncState?) {
         guard let s else { respond(conn, 500, json: ["error": "not ready"]); return }
         let host = lanIP()
-        let payload = "{\"v\":2,\"app\":\"NetSync\",\"host\":\"\(host)\",\"port\":\(s.port),\"token\":\"\(s.token)\"}"
+        let payload = makePairingPayload(token: s.token, host: host, port: s.port,
+                                         name: Host.current().localizedName ?? "Mac")
         let escaped = payload.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? ""
         let pairURL = "netsync://pair?data=\(escaped)"
 
@@ -412,7 +419,7 @@ final class SwiftServer {
           <div class="card">
             <div class="row"><span class="dot"></span><b style="font-size:13px">\(esc(Host.current().localizedName ?? "Mac"))</b></div>
             <p style="margin-top:8px">地址 <code>\(esc(host)):\(s.port)</code></p>
-            <p class="muted" style="margin-top:8px">两边需要连在同一个 Wi-Fi。</p>
+            <p class="muted" style="margin-top:8px">同一 Wi-Fi 可直接连接；在 Mac 上开启跨网络后，不在同一网络也能同步。</p>
           </div>
         </div>
         </html>

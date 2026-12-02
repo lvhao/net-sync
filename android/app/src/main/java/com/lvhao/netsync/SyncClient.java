@@ -13,7 +13,9 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
+import java.net.InetSocketAddress;
 import java.net.Proxy;
+import java.net.Socket;
 import java.net.URL;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
@@ -38,16 +40,84 @@ public class SyncClient {
 
     private final Config cfg;
 
+    private static volatile String activeMode = "";
+    private static volatile String activeTunnel = "";
+    private static volatile long activeAt = 0;
+    private static final long TRANSPORT_TTL = 30_000;
+
     public SyncClient(Config cfg) {
         this.cfg = cfg;
     }
 
-    private HttpURLConnection open(String path, String method) throws IOException {
-        if (cfg.isRemote()) {
-            // 第一次请求前拉起 tailcat；之后是空操作。
-            TailcatTunnel.ensureRunning(cfg.tunnel, cfg.port);
+    /** 当前是否走跨网络隧道，供界面展示。 */
+    public static boolean isRemoteActive() {
+        return "remote".equals(activeMode);
+    }
+
+    /** 重新配对后清掉传输选择，下一次请求重新判断。 */
+    public static void resetTransport() {
+        activeMode = "";
+        activeTunnel = "";
+        activeAt = 0;
+    }
+
+    private static void invalidateTransport() {
+        activeAt = 0;
+    }
+
+    /**
+     * 同一套配对信息里可能同时有局域网地址和隧道地址：
+     * 先快速探测局域网，不通再拉起 tailcat；结果缓存 30 秒。
+     */
+    private String chooseBase() throws IOException {
+        String tunnel = cfg.tunnel == null ? "" : cfg.tunnel;
+        if (tunnel.isEmpty()) {
+            activeMode = "lan";
+            return cfg.lanBaseUrl();
         }
-        URL url = new URL(cfg.baseUrl() + path);
+        long now = System.currentTimeMillis();
+        boolean cached = tunnel.equals(activeTunnel) && now - activeAt < TRANSPORT_TTL;
+        if (cached && "remote".equals(activeMode)) {
+            TailcatTunnel.ensureRunning(tunnel, cfg.port);
+            return remoteBase();
+        }
+        if (!cached || "lan".equals(activeMode)) {
+            if (lanReachable()) {
+                activeMode = "lan";
+                activeTunnel = tunnel;
+                activeAt = now;
+                return cfg.lanBaseUrl();
+            }
+        }
+        TailcatTunnel.ensureRunning(tunnel, cfg.port);
+        activeMode = "remote";
+        activeTunnel = tunnel;
+        activeAt = now;
+        return remoteBase();
+    }
+
+    private String remoteBase() throws IOException {
+        int local = TailcatTunnel.localPort();
+        if (local <= 0) throw new IOException("跨网络隧道未就绪");
+        return "http://127.0.0.1:" + local;
+    }
+
+    private boolean lanReachable() {
+        if (cfg.host.isEmpty() || cfg.host.equals("127.0.0.1") || cfg.host.equals("::1")) {
+            return false;
+        }
+        try (Socket socket = new Socket()) {
+            socket.connect(new InetSocketAddress(cfg.host, cfg.port), 1500);
+            return true;
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
+    private HttpURLConnection open(String path, String method) throws IOException {
+        String base = chooseBase();
+        boolean remote = "remote".equals(activeMode);
+        URL url = new URL(base + path);
         // 直连 Mac 或本机 tailcat 转发端口，必须绕开系统 HTTP 代理
         // （跨网络时 tailcat 子进程自己会用 HTTPS_PROXY）。
         HttpURLConnection c = (HttpURLConnection) url.openConnection(Proxy.NO_PROXY);
@@ -55,7 +125,7 @@ public class SyncClient {
         c.setRequestProperty("X-Sync-Token", cfg.token);
         c.setRequestProperty("X-Device-Id", cfg.deviceId);
         c.setRequestProperty("X-Device-Name", cfg.deviceName);
-        c.setConnectTimeout(cfg.isRemote() ? 20000 : 8000);
+        c.setConnectTimeout(remote ? 20000 : 8000);
         c.setReadTimeout(180000);
         return c;
     }
@@ -84,6 +154,9 @@ public class SyncClient {
             } catch (JSONException e) {
                 throw new IOException("返回格式错误", e);
             }
+        } catch (IOException e) {
+            invalidateTransport();
+            throw e;
         } finally {
             c.disconnect();
         }
@@ -159,6 +232,9 @@ public class SyncClient {
             }
             if (target.exists() && !target.delete()) throw new IOException("无法覆盖 " + target);
             if (!tmp.renameTo(target)) throw new IOException("无法写入 " + target);
+        } catch (IOException e) {
+            invalidateTransport();
+            throw e;
         } finally {
             c.disconnect();
         }
@@ -179,6 +255,9 @@ public class SyncClient {
             }
             int code = c.getResponseCode();
             if (code != 200) throw new IOException("上传失败 HTTP " + code);
+        } catch (IOException e) {
+            invalidateTransport();
+            throw e;
         } finally {
             c.disconnect();
         }
@@ -188,6 +267,9 @@ public class SyncClient {
         HttpURLConnection c = open("/api/file?folder=" + enc(folderId) + "&p=" + enc(path), "DELETE");
         try {
             c.getResponseCode();
+        } catch (IOException e) {
+            invalidateTransport();
+            throw e;
         } finally {
             c.disconnect();
         }

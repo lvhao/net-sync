@@ -45,6 +45,8 @@ final class TailcatTunnel {
     private var generation = 0
     private var stdoutBuffer = ""
     private var stderrLines: [String] = []
+    private let addressLock = NSLock()
+    private var _currentAddress: String?
 
     private init() {
         binaryURL = TailcatTunnel.locateBinary()
@@ -53,10 +55,14 @@ final class TailcatTunnel {
 
     var isEnabled: Bool { desired }
 
-    var address: String? {
-        if case .ready(let value) = status { return value }
-        return nil
+    /// 线程安全的当前隧道地址，服务端 /api/pair 也会读取。
+    var currentAddress: String? {
+        addressLock.lock()
+        defer { addressLock.unlock() }
+        return _currentAddress
     }
+
+    var address: String? { currentAddress }
 
     // ------------------------------------------------------------ 开关
 
@@ -293,6 +299,13 @@ final class TailcatTunnel {
 
     private func update(_ newStatus: TailcatStatus) {
         status = newStatus
+        addressLock.lock()
+        if case .ready(let address) = newStatus {
+            _currentAddress = address
+        } else {
+            _currentAddress = nil
+        }
+        addressLock.unlock()
     }
 
     /// 应用被强杀时子进程可能残留；启动前清理自己留下的 tailcat 实例。

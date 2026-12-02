@@ -2,12 +2,17 @@ package com.lvhao.netsync;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.os.Bundle;
 import android.util.Log;
+import android.view.Gravity;
 import android.view.View;
+import android.view.ViewGroup;
+import android.widget.EditText;
+import android.widget.FrameLayout;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -54,6 +59,7 @@ public class ScanActivity extends Activity {
 
     private PreviewView preview;
     private TextView hint;
+    private TextView paste;
     private ExecutorService analysisExecutor;
     private ProcessCameraProvider cameraProvider;
     private final MultiFormatReader zxing = new MultiFormatReader();
@@ -88,6 +94,8 @@ public class ScanActivity extends Activity {
         setContentView(R.layout.activity_scan);
         preview = findViewById(R.id.preview);
         hint = findViewById(R.id.hint);
+        paste = findViewById(R.id.paste);
+        paste.setOnClickListener(v -> showPasteDialog());
         analysisExecutor = Executors.newSingleThreadExecutor();
         cameraLifecycle.move(Lifecycle.Event.ON_CREATE);
 
@@ -263,20 +271,10 @@ public class ScanActivity extends Activity {
         if (done) return;
         final String payload = raw.trim();
 
-        // 旧格式：{"v":2,"host":...,"token":...}
-        // 跨网络格式：{"v":3,"tc":...,"token":...}
+        // 直接嵌在二维码里的配对信息（v2 局域网 / v3 跨网络 / v4 两者都有）
         if (payload.startsWith("{")) {
             try {
-                JSONObject o = new JSONObject(payload);
-                String token = o.optString("token", "");
-                String tunnel = o.optString("tc", "");
-                if (!tunnel.isEmpty()) {
-                    if (token.isEmpty()) throw new JSONException("missing token");
-                    finishRemotePairing(tunnel, token, o.optString("name", "电脑"),
-                            o.optInt("port", 8765));
-                } else {
-                    finishPairing(o.getString("host"), o.optInt("port", 8765), token);
-                }
+                applyPairingInfo(new JSONObject(payload));
             } catch (Exception ignored) {
                 Log.d(TAG, "ignored QR: " + payload);
             }
@@ -300,12 +298,59 @@ public class ScanActivity extends Activity {
         final int port = url.getPort() > 0 ? url.getPort() : 8765;
         if (host == null || host.isEmpty()) return;
 
+        // 新二维码把 token（以及开启跨网时的 tc）直接放在 URL 里，
+        // 手机不在局域网也能靠扫码完成配对，不需要再访问电脑。
+        String token = queryParam(url, "token");
+        if (!token.isEmpty()) {
+            try {
+                JSONObject o = new JSONObject();
+                o.put("token", token);
+                o.put("host", host);
+                int p = parsePort(queryParam(url, "port"), port);
+                o.put("port", p);
+                o.put("remotePort", p);
+                String tc = queryParam(url, "tc");
+                if (!tc.isEmpty()) o.put("tc", tc);
+                String name = queryParam(url, "name");
+                if (!name.isEmpty()) o.put("name", name);
+                applyPairingInfo(o);
+                return;
+            } catch (Exception e) {
+                Log.d(TAG, "embedded pairing failed: " + e.getMessage());
+            }
+        }
+
         done = true;
         hint.post(() -> hint.setText("已识别，正在连接电脑…"));
         new Thread(() -> fetchPairInfo(host, port)).start();
     }
 
-    /** 从 /api/pair 取回 token，完成配对。 */
+    private static String queryParam(java.net.URL url, String key) {
+        String query = url.getQuery();
+        if (query == null || query.isEmpty()) return "";
+        for (String part : query.split("&")) {
+            int eq = part.indexOf('=');
+            if (eq <= 0) continue;
+            try {
+                String k = java.net.URLDecoder.decode(part.substring(0, eq), "UTF-8");
+                if (!key.equals(k)) continue;
+                return java.net.URLDecoder.decode(part.substring(eq + 1), "UTF-8");
+            } catch (Exception ignored) {
+            }
+        }
+        return "";
+    }
+
+    private static int parsePort(String value, int fallback) {
+        try {
+            int p = Integer.parseInt(value);
+            return p > 0 ? p : fallback;
+        } catch (Exception e) {
+            return fallback;
+        }
+    }
+
+    /** 从 /api/pair 取回配对信息；局域网和跨网络一次拿全。 */
     private void fetchPairInfo(String host, int port) {
         java.net.HttpURLConnection c = null;
         try {
@@ -322,14 +367,14 @@ public class ScanActivity extends Activity {
                 while ((n = in.read(buf)) > 0) bos.write(buf, 0, n);
             }
             JSONObject o = new JSONObject(new String(bos.toByteArray(), "UTF-8"));
-            String token = o.getString("token");
-            if (token.isEmpty()) throw new java.io.IOException("empty token");
-            finishPairing(o.optString("host", host), o.optInt("port", port), token);
+            if (o.optString("host", "").isEmpty()) o.put("host", host);
+            if (o.optInt("port", 0) <= 0) o.put("port", port);
+            applyPairingInfo(o);
         } catch (Exception e) {
             Log.w(TAG, "pair info failed: " + e.getMessage());
+            done = false;
             runOnUiThread(() -> {
-                done = false;
-                hint.setText("连不上电脑，请确认窗口打开且在同一 Wi-Fi");
+                hint.setText("连不上电脑，请确认窗口打开；也可以改用「粘贴配对链接」");
                 toast("配对失败：" + e.getMessage());
             });
         } finally {
@@ -337,34 +382,72 @@ public class ScanActivity extends Activity {
         }
     }
 
-    private void finishPairing(String host, int port, String token) {
+    /**
+     * v4 信息同时带局域网 host/port 和跨网络 tc；之后由 SyncClient
+     * 自动选择直连还是隧道，用户不需要再选模式。
+     */
+    private void applyPairingInfo(JSONObject o) throws JSONException {
+        String token = o.optString("token", "");
+        String tunnel = o.optString("tc", "");
+        String host = o.optString("host", "");
+        int port = o.optInt("port", 0);
+        int remotePort = o.optInt("remotePort", port > 0 ? port : 8765);
+        if (port <= 0) port = remotePort;
+        String name = o.optString("name", "电脑");
+
+        if (token.isEmpty() || (host.isEmpty() && tunnel.isEmpty())) {
+            throw new JSONException("incomplete pairing");
+        }
+        String hintText = "配对成功，正在读取文件夹…";
+        if (!tunnel.isEmpty() && !TailcatTunnel.isSupported()) {
+            // 32 位安装包没有 tailcat：有局域网地址就退回局域网，否则失败。
+            if (host.isEmpty()) throw new JSONException("remote unsupported");
+            tunnel = "";
+        } else if (!tunnel.isEmpty()) {
+            hintText = "配对成功，自动选择直连或跨网络…";
+        }
+
+        Config.applyPairing(this, host, port, token, tunnel, remotePort, name);
+        SyncClient.resetTransport();
+        done = true;
+        final String doneHint = hintText;
         runOnUiThread(() -> {
-            Config.applyLan(this, host, port, token);
-            new Thread(TailcatTunnel::stop).start();
-            done = true;
-            hint.setText("配对成功，正在读取文件夹…");
+            hint.setText(doneHint);
             setResult(RESULT_OK, new Intent());
             finish();
         });
     }
 
-    /** 跨网络配对：地址里已经带 token，不需要再访问电脑。 */
-    private void finishRemotePairing(String tunnel, String token, String name, int port) {
-        if (!TailcatTunnel.isSupported()) {
-            runOnUiThread(() -> {
-                done = false;
-                hint.setText("这个安装包不含跨网络组件（需要 arm64 手机）");
-                toast("此安装包不含跨网络组件");
-            });
-            return;
-        }
-        runOnUiThread(() -> {
-            Config.applyRemote(this, tunnel, token, name, port);
-            done = true;
-            hint.setText("配对成功，正在建立加密隧道…");
-            setResult(RESULT_OK, new Intent());
-            finish();
-        });
+    /** 拿不到二维码时的兜底：粘贴配对链接或旧版配对 JSON。 */
+    private void showPasteDialog() {
+        final EditText input = new EditText(this);
+        input.setHint("粘贴 http://…/pair?… 链接，或旧版配对信息");
+        input.setTextSize(12);
+        input.setMinLines(3);
+        input.setGravity(Gravity.TOP | Gravity.START);
+        int pad = Math.round(20 * getResources().getDisplayMetrics().density);
+        FrameLayout box = new FrameLayout(this);
+        box.setPadding(pad, pad / 2, pad, 0);
+        box.addView(input, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        new AlertDialog.Builder(this)
+                .setTitle("粘贴配对链接")
+                .setView(box)
+                .setNegativeButton("取消", null)
+                .setPositiveButton("连接", (dialog, which) -> {
+                    try {
+                        String text = input.getText().toString().trim();
+                        if (text.startsWith("{")) {
+                            applyPairingInfo(new JSONObject(text));
+                        } else {
+                            done = false;
+                            handle(text);
+                        }
+                    } catch (Exception e) {
+                        toast("无法识别这段配对信息");
+                    }
+                })
+                .show();
     }
 
     @Override

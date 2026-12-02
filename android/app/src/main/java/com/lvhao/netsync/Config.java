@@ -129,7 +129,8 @@ public final class Config {
         return !token.isEmpty() && (!host.isEmpty() || !tunnel.isEmpty());
     }
 
-    public boolean isRemote() {
+    /** 是否保存了跨网络地址（不代表当前一定在用）。 */
+    public boolean hasTunnel() {
         return tunnel != null && !tunnel.isEmpty();
     }
 
@@ -138,41 +139,32 @@ public final class Config {
         return null;
     }
 
-    /** 记录一次性局域网配对；返回是否换了电脑（需要清空文件夹映射）。 */
-    public static boolean applyLan(Context ctx, String host, int port, String token) {
+    /**
+     * 记录一次配对。v4 信息同时带局域网 host/port 和跨网络 tc；
+     * 旧版 v3 只有 tc 时会落到 127.0.0.1 + remotePort。
+     * 返回是否换了电脑（需要清空文件夹映射）。
+     */
+    public static boolean applyPairing(Context ctx, String host, int port, String token,
+                                       String tunnel, int remotePort, String name) {
         Config c = load(ctx);
-        boolean same = host.equals(c.host) && port == c.port
-                && token.equals(c.token) && !c.isRemote();
-        c.host = host;
-        c.port = port;
+        String h = host == null ? "" : host.trim();
+        String t = tunnel == null ? "" : tunnel.trim();
+        int p = port > 0 ? port : (remotePort > 0 ? remotePort : 8765);
+        if (h.isEmpty() && !t.isEmpty()) h = "127.0.0.1";
+        boolean same = h.equals(c.host) && p == c.port
+                && token.equals(c.token) && t.equals(c.tunnel);
+        c.host = h;
+        c.port = p;
         c.token = token;
-        c.tunnel = "";
-        if (!same) c.pairs.clear();
-        c.save(ctx);
-        return !same;
-    }
-
-    /** 记录跨网络配对；返回是否换了电脑（需要清空文件夹映射）。 */
-    public static boolean applyRemote(Context ctx, String tunnel, String token,
-                                      String name, int remotePort) {
-        Config c = load(ctx);
-        boolean same = tunnel.equals(c.tunnel) && token.equals(c.token);
-        c.tunnel = tunnel;
-        c.host = "127.0.0.1";
-        c.port = remotePort > 0 ? remotePort : 8765;
-        c.token = token;
+        c.tunnel = t;
         if (name != null && !name.isEmpty()) c.computerName = name;
         if (!same) c.pairs.clear();
         c.save(ctx);
         return !same;
     }
 
-    public String baseUrl() {
-        if (isRemote()) {
-            int local = TailcatTunnel.localPort();
-            if (local <= 0) local = 18765;   // 隧道尚未启动时的占位；请求前会先启动
-            return "http://127.0.0.1:" + local;
-        }
+    /** 局域网地址；跨网络时由 SyncClient 自动改用隧道。 */
+    public String lanBaseUrl() {
         String h = host.contains(":") ? "[" + host + "]" : host;
         return "http://" + h + ":" + port;
     }
