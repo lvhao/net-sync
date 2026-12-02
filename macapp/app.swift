@@ -1198,9 +1198,8 @@ final class MainWindowController: NSWindowController {
     private let copyButton = ActionButton("复制", tone: .quiet, target: nil, action: nil, size: 10)
     private let remoteSwitch = NSSwitch()
     private let remoteLabel = NSTextField(labelWithString: "跨网直连")
-    private let remoteDot = StatusDot()
-    private let remoteStatus = NSTextField(labelWithString: "默认同一 Wi-Fi")
-    private let remoteHint = NSTextField(labelWithString: "手机不在同一 Wi-Fi 时也走加密隧道，\n打不通会自动经中继。")
+    private let remoteDetail = NSTextField(
+        labelWithString: "默认同一 Wi-Fi；开启后不在同一 Wi-Fi\n也走加密隧道，打不通会自动经中继。")
 
     // 工作区
     private let headerStatus = Pill(text: "正在启动", color: Theme.muted, fill: Theme.cardSoft)
@@ -1379,16 +1378,12 @@ final class MainWindowController: NSWindowController {
         qrView.layer?.minificationFilter = .nearest
         qrView.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([
-            qrView.widthAnchor.constraint(equalToConstant: 184),
-            qrView.heightAnchor.constraint(equalToConstant: 184),
+            qrView.widthAnchor.constraint(equalToConstant: 192),
+            qrView.heightAnchor.constraint(equalToConstant: 192),
         ])
 
-        let scanTitle = label("手机扫码", size: 11.5, weight: .medium)
+        let scanTitle = label("用 App 内扫码配对", size: 11, weight: .medium)
         scanTitle.alignment = .center
-        let scanHint = label("用 App 内扫码即配对。", size: 9.5, color: Theme.faint)
-        scanHint.alignment = .center
-        scanHint.maximumNumberOfLines = 1
-        scanHint.lineBreakMode = .byWordWrapping
 
         let panelDivider = NSView()
         panelDivider.wantsLayer = true
@@ -1406,36 +1401,27 @@ final class MainWindowController: NSWindowController {
         remoteSwitch.controlSize = .small
         remoteSwitch.translatesAutoresizingMaskIntoConstraints = false
 
-        remoteStatus.font = Theme.sans(9.5)
-        remoteStatus.textColor = Theme.faint
-        remoteStatus.maximumNumberOfLines = 1
-        remoteStatus.lineBreakMode = .byTruncatingTail
-        remoteStatus.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        remoteStatus.translatesAutoresizingMaskIntoConstraints = false
-
-        let remoteRow = hstack([remoteLabel, NSView(), remoteDot, remoteStatus, remoteSwitch],
-                               spacing: 5)
+        let remoteRow = hstack([remoteLabel, NSView(), remoteSwitch], spacing: 8)
         remoteRow.widthAnchor.constraint(equalToConstant: 252).isActive = true
 
-        remoteHint.font = Theme.sans(9.5)
-        remoteHint.textColor = Theme.faint
-        remoteHint.maximumNumberOfLines = 2
-        remoteHint.lineBreakMode = .byWordWrapping
-        remoteHint.translatesAutoresizingMaskIntoConstraints = false
+        remoteDetail.font = Theme.sans(9.5)
+        remoteDetail.textColor = Theme.faint
+        remoteDetail.maximumNumberOfLines = 2
+        remoteDetail.lineBreakMode = .byWordWrapping
+        remoteDetail.translatesAutoresizingMaskIntoConstraints = false
 
-        let qrInner = vstack([qrView, scanTitle, scanHint, panelDivider, remoteRow, remoteHint],
-                             spacing: 8, alignment: .centerX)
-        qrInner.setCustomSpacing(8, after: qrView)
-        qrInner.setCustomSpacing(5, after: scanTitle)
-        qrInner.setCustomSpacing(11, after: scanHint)
-        qrInner.setCustomSpacing(10, after: panelDivider)
-        qrInner.setCustomSpacing(5, after: remoteRow)
+        let qrInner = vstack([qrView, scanTitle, panelDivider, remoteRow, remoteDetail],
+                             spacing: 10, alignment: .centerX)
+        qrInner.setCustomSpacing(12, after: qrView)
+        qrInner.setCustomSpacing(14, after: scanTitle)
+        qrInner.setCustomSpacing(12, after: panelDivider)
+        qrInner.setCustomSpacing(6, after: remoteRow)
         let pairPanel = Panel(qrInner, padding: 14, radius: 14)
         pairPanel.setContentHuggingPriority(.required, for: .vertical)
         pairPanel.setContentCompressionResistancePriority(.required, for: .vertical)
-        pairPanel.heightAnchor.constraint(equalToConstant: 330).isActive = true
-        remoteHint.widthAnchor.constraint(equalToConstant: 252).isActive = true
-        remoteHint.alignment = .left
+        pairPanel.heightAnchor.constraint(equalToConstant: 326).isActive = true
+        remoteDetail.widthAnchor.constraint(equalToConstant: 252).isActive = true
+        remoteDetail.alignment = .left
 
         let steps = vstack([
             stepLine("1", "扫码，自动完成配对"),
@@ -1591,31 +1577,30 @@ final class MainWindowController: NSWindowController {
         let remoteOn = state?.remote == true
         remoteSwitch.state = remoteOn ? .on : .off
         remoteSwitch.isEnabled = TailcatTunnel.shared.binaryURL != nil
-        var remoteColor = Theme.faint
-        var remoteText = "默认同一 Wi-Fi"
-        var remoteTip: String?
+        var detailColor = Theme.faint
+        var detailText = "默认同一 Wi-Fi；开启后不在同一 Wi-Fi\n也走加密隧道，打不通会自动经中继。"
+        var detailTip: String?
         if TailcatTunnel.shared.binaryURL == nil {
-            remoteText = "不可用"
+            detailText = "当前安装包不含跨网络组件"
         } else if remoteOn {
             switch TailcatTunnel.shared.status {
             case .unavailable:
-                remoteText = "不可用"
+                detailText = "当前安装包不含跨网络组件"
             case .off, .starting:
-                remoteText = "正在建立…"
-                remoteColor = Theme.amber
+                detailText = "正在建立加密隧道…"
+                detailColor = Theme.amber
             case .ready:
-                remoteText = "已就绪"
-                remoteColor = Theme.ok
+                detailText = "已就绪 · 不在同一 Wi-Fi 时自动走加密隧道"
+                detailColor = Theme.ok
             case .failed(let message):
-                remoteText = "建立失败"
-                remoteColor = Theme.danger
-                remoteTip = message
+                detailText = "建立失败 · 悬停查看原因"
+                detailColor = Theme.danger
+                detailTip = message
             }
         }
-        remoteDot.tint(remoteColor)
-        remoteStatus.stringValue = remoteText
-        remoteStatus.textColor = remoteColor == Theme.faint ? Theme.faint : remoteColor
-        remoteStatus.toolTip = remoteTip
+        remoteDetail.stringValue = detailText
+        remoteDetail.textColor = detailColor
+        remoteDetail.toolTip = detailTip
         refreshQR()
 
         if running {
