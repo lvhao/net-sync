@@ -1,0 +1,343 @@
+name: Release
+
+# 三端打包：macOS（通用二进制）/ Android（APK）/ iOS（未签名 IPA）
+#
+# - 推送到 main / feat/tailcat-remote 且改动相关目录：只构建并上传 Actions artifact
+# - 推送 v* 标签（如 v2.1、v2.2-beta.1）：构建后创建 GitHub Release，三个包一起挂上去
+# - 也可以手动触发（workflow_dispatch）
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+      - feat/tailcat-remote
+    tags:
+      - "v*"
+    paths:
+      - "macapp/**"
+      - "mac_server.py"
+      - "build-mac.sh"
+      - "scripts/**"
+      - "licenses/**"
+      - "android/**"
+      - "ios/**"
+      - ".github/workflows/release.yml"
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: "1"
+  HOMEBREW_NO_INSTALL_CLEANUP: "1"
+
+jobs:
+  # ---------------------------------------------------------------- Android
+  android:
+    name: Android APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: "platforms;android-34 build-tools;34.0.0 platform-tools"
+
+      - name: Set up Gradle 8.9
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: "8.9"
+
+      - name: Fetch tailcat (arm64)
+        run: ./android/fetch-tailcat.sh
+
+      # 版本号跟 tag 对齐：v2.2 -> versionName 2.2，versionCode 按主/次/补丁+预发布序号换算
+      - name: Build APK
+        working-directory: android
+        run: |
+          set -eu
+          NAME="2.1"; CODE="3"
+          if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+            NAME="${GITHUB_REF_NAME#v}"
+            # 主.次.补丁 各占固定位数，末三位留给预发布序号；
+            # 正式版固定 999，保证 2.2-beta.3 < 2.2，且预发布之间递增。
+            BASE="${NAME%%-*}"
+            RANK=999
+            case "$NAME" in
+              *-beta.*) RANK="${NAME##*-beta.}" ;;
+            esac
+            CODE=$(printf '%s %s' "$BASE" "$RANK" | awk '{split($1, v, ".");
+              printf "%d", v[1]*10000000 + v[2]*100000 + v[3]*1000 + $2}')
+          fi
+          echo "versionName=$NAME versionCode=$CODE"
+          gradle --no-daemon assembleDebug \
+            -PnetsyncVersionName="$NAME" -PnetsyncVersionCode="$CODE"
+
+      - name: Collect APK
+        run: |
+          set -eu
+          APK=$(find android/app/build/outputs/apk -name '*.apk' -print -quit)
+          [ -n "$APK" ] || { echo "没有产出 APK" >&2; exit 1; }
+          mkdir -p dist
+          cp "$APK" dist/netsync.apk
+          ls -lh dist/netsync.apk
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: netsync-apk
+          path: dist/netsync.apk
+          retention-days: 14
+
+  # -------------------------------------------------------------------- macOS
+  macos:
+    name: macOS universal app
+    # 要等 APK 产出来内嵌，手机扫码才能下载 Android 版
+    needs: android
+    runs-on: macos-15
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+
+      # App 里内嵌 APK，手机扫二维码才能直接下载 Android 版
+      - name: Download Android APK
+        uses: actions/download-artifact@v8
+        with:
+          name: netsync-apk
+          path: out
+
+      # tailcat v0.8.0 的 go.mod 要求 go >= 1.27.4，用 stable 省得手动跟着升
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: stable
+
+      # 自己交叉编译出 arm64 + x86_64 通用二进制；brew 的包只有 runner 本机架构
+      - name: Build universal tailcat
+        run: ./scripts/fetch-tailcat-macos.sh
+
+      # 版本号跟 tag 对齐（v2.2 -> 2.2）；分支构建保留仓库里的默认值
+      - name: Apply version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          set -eu
+          VERSION="${GITHUB_REF_NAME#v}"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" \
+            macapp/Info.plist
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $VERSION" \
+            macapp/Info.plist
+          echo "macOS 版本: $VERSION"
+
+      - name: Build universal app
+        env:
+          NETSYNC_ARCHS: "arm64 x86_64"
+          NETSYNC_MIN_MACOS: "12.0"
+        run: ./build-mac.sh
+
+      - name: Verify app
+        run: |
+          set -eu
+          ARCHS=$(lipo -archs NetSync.app/Contents/MacOS/NetSync)
+          echo "架构: $ARCHS"
+          case "$ARCHS" in
+            *arm64*) ;;
+            *) echo "缺少 arm64" >&2; exit 1 ;;
+          esac
+          case "$ARCHS" in
+            *x86_64*) ;;
+            *) echo "缺少 x86_64" >&2; exit 1 ;;
+          esac
+          test -f NetSync.app/Contents/Resources/out/netsync.apk
+          test -x NetSync.app/Contents/Resources/bin/tailcat
+          codesign --verify --deep --strict NetSync.app
+
+      - name: Package zip
+        run: |
+          set -eu
+          mkdir -p dist
+          # ditto 保留扩展属性、符号链接和可执行位，否则解压后签名失效
+          ditto -c -k --sequesterRsrc --keepParent NetSync.app dist/netsync-macos.zip
+          ls -lh dist/netsync-macos.zip
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: netsync-macos
+          path: dist/netsync-macos.zip
+          retention-days: 14
+
+  # ---------------------------------------------------------------------- iOS
+  ios:
+    name: iOS unsigned IPA
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+
+      # tailcat v0.8.0 的 go.mod 要求 go >= 1.27.4，用 stable 省得手动跟着升
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: stable
+
+      - name: Show toolchain
+        run: |
+          xcodebuild -version
+          go version
+
+      - name: Build tailcat XCFramework
+        run: |
+          if [ ! -d ios/Vendor/tailcat ]; then
+            git clone --depth 1 --branch v0.8.0 \
+              https://github.com/tailscale/tailcat.git ios/Vendor/tailcat
+          fi
+          make -C ios/Vendor/tailcat/swift xcframework
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      # 版本号跟 tag 对齐（v2.2 -> 2.2）；分支构建保留仓库里的默认值
+      - name: Apply version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          set -eu
+          VERSION="${GITHUB_REF_NAME#v}"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" \
+            ios/NetSync/Info.plist
+          echo "iOS 版本: $VERSION"
+
+      - name: Generate Xcode project
+        working-directory: ios
+        run: xcodegen generate
+
+      - name: Build for device (unsigned)
+        working-directory: ios
+        run: |
+          xcodebuild \
+            -project NetSync.xcodeproj \
+            -scheme NetSync \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            PROVISIONING_PROFILE_SPECIFIER="" \
+            build
+
+      - name: Package IPA
+        working-directory: ios
+        run: |
+          set -eu
+          APP=$(find build/Build/Products/Release-iphoneos -maxdepth 1 -name '*.app' -print -quit)
+          [ -n "$APP" ] || { echo "没有产出 .app" >&2; exit 1; }
+          rm -rf dist
+          mkdir -p dist/Payload
+          cp -R "$APP" dist/Payload/
+          cd dist
+          zip -qry netsync-ios-unsigned.ipa Payload
+          ls -lh netsync-ios-unsigned.ipa
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: netsync-ios
+          path: ios/dist/netsync-ios-unsigned.ipa
+          retention-days: 14
+
+  # ------------------------------------------------------------------ Release
+  publish:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [android, macos, ios]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Download all packages
+        uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Rename and checksum
+        id: assets
+        run: |
+          set -eu
+          VERSION="${GITHUB_REF_NAME#v}"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          cd dist
+          mv netsync-macos.zip        "NetSync-${VERSION}-macos-universal.zip"
+          mv netsync.apk              "NetSync-${VERSION}-android.apk"
+          mv netsync-ios-unsigned.ipa "NetSync-${VERSION}-ios-unsigned.ipa"
+          for f in *; do
+            [ "${f##*.}" = "sha256" ] && continue
+            sha256sum "$f" > "$f.sha256"
+          done
+          ls -lh
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          VERSION="${{ steps.assets.outputs.version }}"
+          PRERELEASE=""
+          case "$GITHUB_REF_NAME" in
+            *-*) PRERELEASE="--prerelease" ;;
+          esac
+          NOTES=$(mktemp)
+          cat > "$NOTES" <<EOF
+          NetSync ${VERSION}，三个平台一起发。
+
+          | 平台 | 文件 | 说明 |
+          |---|---|---|
+          | macOS 12+ | \`NetSync-${VERSION}-macos-universal.zip\` | 通用二进制（Apple Silicon + Intel），未公证 |
+          | Android 8.0+ | \`NetSync-${VERSION}-android.apk\` | debug 签名，可直接安装 |
+          | iOS 17+ | \`NetSync-${VERSION}-ios-unsigned.ipa\` | 未签名，需要 AltStore / Sideloadly 自签 |
+
+          ## 安装
+
+          **macOS**：解压后把 \`NetSync.app\` 拖进「应用程序」。未签名 App 首次打开会被 Gatekeeper 拦，
+          右键 →「打开」，或者执行：
+
+          \`\`\`bash
+          xattr -dr com.apple.quarantine /Applications/NetSync.app
+          \`\`\`
+
+          需要 macOS 12 或更新版本。
+
+          **Android**：直接安装 APK；首次打开需要授予「所有文件访问」权限。
+
+          **iOS**：未签名 IPA 不能直接装，用 AltStore / Sideloadly 自签（免费 Apple ID 有效期 7 天），
+          或者拉源码用 Xcode 选自己的 Team 运行。
+
+          ## 校验
+
+          每个包都带 \`.sha256\` 文件：
+
+          \`\`\`bash
+          shasum -a 256 -c NetSync-${VERSION}-macos-universal.zip.sha256
+          \`\`\`
+          EOF
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            # 重跑：覆盖已有资产，不动 release 说明
+            gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" dist/* \
+              --title "NetSync ${VERSION}" \
+              --notes-file "$NOTES" \
+              $PRERELEASE
+          fi

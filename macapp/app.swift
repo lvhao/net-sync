@@ -87,6 +87,11 @@ func bundleDir() -> URL {
         .deletingLastPathComponent()
 }
 
+/// 版本号只在 Info.plist 里维护一份，发版时由 CI 改写。
+let appVersion: String = {
+    Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0"
+}()
+
 func baseDir() -> URL {
     let bundled = bundleDir().appendingPathComponent("Resources")
     if FileManager.default.fileExists(atPath: bundled.appendingPathComponent("mac_server.py").path) {

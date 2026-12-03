@@ -195,7 +195,7 @@ final class SwiftServer {
         switch (method, path) {
         case ("GET", "/api/ping"):
             respond(conn, 200, json: [
-                "ok": true, "app": "NetSync", "version": "2.1",
+                "ok": true, "app": "NetSync", "version": appVersion,
                 "name": Host.current().localizedName ?? "Mac",
                 "folders": state?.folders.count ?? 0,
             ])

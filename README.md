@@ -80,6 +80,22 @@ NetSync 默认只做一件事：**在你自己的局域网里，把两个文件�
 
 ## 快速开始
 
+不想自己编译的话，直接下载 [Releases](https://github.com/lvhao/net-sync/releases) 里的三个包：
+
+| 平台 | 文件 | 说明 |
+|---|---|---|
+| macOS 12+ | `NetSync-<版本>-macos-universal.zip` | 通用二进制（Apple Silicon + Intel），未公证 |
+| Android 8.0+ | `NetSync-<版本>-android.apk` | debug 签名，可直接安装 |
+| iOS 17+ | `NetSync-<版本>-ios-unsigned.ipa` | 未签名，需要自签 |
+
+macOS 端未签名、未公证，首次打开会被 Gatekeeper 拦住：右键 App →「打开」，
+或者执行 `xattr -dr com.apple.quarantine /Applications/NetSync.app`。
+
+iOS 的未签名 IPA 不能直接安装，用 AltStore / Sideloadly 自签（免费 Apple ID 有效期 7 天），
+或者拉源码用 Xcode 选自己的 Team 运行。
+
+下面是从源码构建各端的方法。
+
 ### 1. 构建 Mac 端
 
 需要 macOS 12+ 和 Xcode Command Line Tools（`xcode-select --install`）。
@@ -102,6 +118,15 @@ brew install tailcat
 
 没有安装也能构建，只是「跨网直连」不可用。构建脚本按 `NETSYNC_TAILCAT` →
 `out/tailcat` → PATH → Homebrew 的顺序查找，并把二进制签名后放进 App。
+
+要发布时，用下面的命令编出 arm64 + x86_64 通用二进制，再编出通用 App：
+
+```bash
+./scripts/fetch-tailcat-macos.sh              # 需要 Go，交叉编译出 out/tailcat
+NETSYNC_ARCHS="arm64 x86_64" ./build-mac.sh   # 通用 App
+```
+
+`NETSYNC_MIN_MACOS` 可以覆盖最低系统版本，默认 12.0，和 `Info.plist` 保持一致。
 
 也可以双击 `启动同步.command`，直接用命令行版服务。
 
@@ -154,7 +179,7 @@ open NetSync.xcodeproj
 ### 4. 配对
 
 1. Mac 上打开 NetSync，窗口左侧出现二维码
-2. 手机安装 App（Android 可扫同一个二维码下载 APK；iOS 用 Xcode 构建安装）
+2. 手机安装 App（Android 可扫同一个二维码下载 APK；iOS 用 Release 里的 IPA 或 Xcode 构建安装）
 3. 手机点「扫码添加电脑」，扫 Mac 窗口里的二维码
 4. 给每个文件夹选择手机上的目标目录
 
@@ -255,6 +280,10 @@ net-sync/
 │   ├── Vendor/tailcat/     # setup.sh 拉取的 tailcat（gitignore）
 │   └── scripts/setup.sh    # 编译 XCFramework 并生成 Xcode 工程
 ├── licenses/               # 第三方许可证
+├── scripts/
+│   └── fetch-tailcat-macos.sh  # 交叉编译 macOS 通用 tailcat
+├── .github/workflows/
+│   └── release.yml         # 三端打包，推 v* 标签时发 Release
 ├── mac_server.py           # 命令行版服务
 ├── mac_gui.py              # 旧版 Python GUI（保留参考）
 ├── build-mac.sh            # 构建 NetSync.app
@@ -272,6 +301,8 @@ net-sync/
 - 按整文件传输，没有块级增量
 - 数据库文件（`*.db` / `*.sqlite`）默认跳过，避免同步到写入中的状态
 - iOS beta 以未签名 IPA 发布，需要自签安装；正式 TestFlight 分发需要 Apple Developer 账号
+- macOS 包是 ad-hoc 签名、未公证的，首次打开需要右键「打开」或手动去掉 quarantine 属性
+- Android 包是 debug 签名的，不是 Play 商店版本
 - 没有 Windows 客户端
 - 个人项目，接口和界面都可能变
 

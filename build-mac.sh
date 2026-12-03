@@ -33,6 +33,7 @@ if [ -n "$TAILCAT" ]; then
 else
   echo "提示：未找到 tailcat，跨网络功能不可用。"
   echo "      安装后重新构建即可：brew install tailcat && ./build-mac.sh"
+  echo "      或者自己编一个通用二进制：./scripts/fetch-tailcat-macos.sh"
 fi
 
 # 有 Android 产物就一并塞进 App，手机扫码即可下载安装
@@ -40,12 +41,30 @@ if [ -f out/netsync.apk ]; then
   cp out/netsync.apk "$APP/Contents/Resources/out/netsync.apk"
 fi
 
-swiftc -O -o "$APP/Contents/MacOS/NetSync" \
-  macapp/main.swift macapp/app.swift macapp/server.swift macapp/tailcat.swift
+# 目标架构：默认只编当前机器，发布时传 NETSYNC_ARCHS="arm64 x86_64" 出通用包。
+# 最低系统版本跟 Info.plist 的 LSMinimumSystemVersion 保持一致。
+ARCHS="${NETSYNC_ARCHS:-$(uname -m)}"
+MIN_MACOS="${NETSYNC_MIN_MACOS:-12.0}"
+
+mkdir -p "$APP/Contents/MacOS"
+TMPDIR_BUILD=$(mktemp -d)
+trap 'rm -rf "$TMPDIR_BUILD"' EXIT
+ARCH_COUNT=0
+for arch in ${=ARCHS}; do
+  swiftc -O -target "${arch}-apple-macos${MIN_MACOS}" -o "$TMPDIR_BUILD/NetSync.$arch" \
+    macapp/main.swift macapp/app.swift macapp/server.swift macapp/tailcat.swift
+  ARCH_COUNT=$((ARCH_COUNT + 1))
+done
+
+if [ "$ARCH_COUNT" -eq 1 ]; then
+  cp "$TMPDIR_BUILD"/NetSync.* "$APP/Contents/MacOS/NetSync"
+else
+  lipo -create -output "$APP/Contents/MacOS/NetSync" "$TMPDIR_BUILD"/NetSync.*
+fi
 
 # 嵌套的可执行文件必须先单独签名，再签整个 App
 if [ -f "$APP/Contents/Resources/bin/tailcat" ]; then
   codesign --force --sign - "$APP/Contents/Resources/bin/tailcat"
 fi
 codesign --force --sign - "$APP"
-echo "已生成 $APP"
+echo "已生成 $APP ($(lipo -archs "$APP/Contents/MacOS/NetSync" 2>/dev/null || echo unknown))"

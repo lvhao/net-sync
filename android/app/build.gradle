@@ -1,5 +1,9 @@
 plugins { id 'com.android.application' }
 
+// 版本号默认值；发版时由 CI 用 -PnetsyncVersionName=... -PnetsyncVersionCode=... 覆盖
+def netsyncVersionName = (project.findProperty('netsyncVersionName') ?: '2.1').toString()
+def netsyncVersionCode = (project.findProperty('netsyncVersionCode') ?: '3').toString().toInteger()
+
 android {
     namespace 'com.lvhao.netsync'
     compileSdk 34
@@ -8,8 +12,8 @@ android {
         applicationId "com.lvhao.netsync"
         minSdk 26
         targetSdk 34
-        versionCode 3
-        versionName "2.1"
+        versionCode netsyncVersionCode
+        versionName netsyncVersionName
     }
 
     compileOptions {
