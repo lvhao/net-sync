@@ -30,6 +30,9 @@ final class SwiftServer {
     private let hashQueue = DispatchQueue(label: "netsync.hash", qos: .userInitiated)
     /// 同时在哈希队列里的块数上限，超限就暂停 receive，避免整文件堆在内存里。
     private static let maxPendingHashes = 4
+    /// 每个目标路径最后一次成功 rename 的上传代际；后台哈希只认这个代际。
+    /// 只在 `queue` 上访问。
+    private var latestCommits: [String: UUID] = [:]
 
     /// 头部阶段缓冲上限；body 按 Content-Length 流式落盘，不再进内存。
     private static let maxHeaderBytes = 1 << 20
@@ -234,6 +237,7 @@ final class SwiftServer {
                 respond(conn, 403, json: ["error": "ignored path"]); return
             }
             try? FileManager.default.removeItem(at: url)
+            latestCommits.removeValue(forKey: url.path)
             hashes.remove(folderId: folder.id, rel: SyncPath.key(rel))
             hashes.saveIfDirty()
             respond(conn, 200, json: ["ok": true])
@@ -281,6 +285,8 @@ final class SwiftServer {
         var hasher = SHA256()
         var received: Int64 = 0
         var finished = false
+        /// 本次 PUT 的唯一代际，防止旧的同路径上传把哈希写进新内容。
+        let generation = UUID()
         /// 已交给 hashQueue、尚未回传完成的块数；只在 `queue` 上读写。
         var pendingHashes = 0
         /// 因 pendingHashes 达到上限而暂停的 receive，等哈希追上来再续。
@@ -336,7 +342,9 @@ final class SwiftServer {
 
         try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(),
                                                  withIntermediateDirectories: true)
-        let tmp = URL(fileURLWithPath: url.path + ".netsync-tmp")
+        // 每次 PUT 唯一：同路径并发上传各自写自己的临时文件，互不截断/删除。
+        // 仍以 .netsync-tmp 结尾，三端忽略规则不用改。
+        let tmp = URL(fileURLWithPath: url.path + ".\(UUID().uuidString).netsync-tmp")
         let fd = open(tmp.path, O_WRONLY | O_CREAT | O_TRUNC, 0o600)
         guard fd >= 0 else {
             respond(conn, 500, json: ["error": "write failed"]); return
@@ -424,12 +432,14 @@ final class SwiftServer {
             let sha = s.hasher.finalize().map { String(format: "%02x", $0) }.joined()
             guard let self else { return }
             self.queue.async {
-                // 后台哈希期间文件可能被再次 PUT/DELETE；stat 变了就不登记旧内容
-                guard let st = s.commitStat, let now = HashCache.stat(s.target),
+                // 后台哈希期间文件可能被再次 PUT/DELETE；代际或 stat 变了就不登记旧内容
+                guard self.latestCommits[s.target.path] == s.generation,
+                      let st = s.commitStat, let now = HashCache.stat(s.target),
                       now.size == st.size, now.mtimeMs == st.mtimeMs,
                       now.ctimeMs == st.ctimeMs else { return }
                 s.hashes.record(folderId: s.folderId, rel: s.relKey, sha: sha, stat: st)
                 s.hashes.saveIfDirty()
+                self.latestCommits.removeValue(forKey: s.target.path)
             }
         }
     }
@@ -451,6 +461,7 @@ final class SwiftServer {
         }
         s.committed = true
         s.commitStat = HashCache.stat(s.target)
+        latestCommits[s.target.path] = s.generation
         SwiftServer.noteSync(device: s.device, folder: s.folderId, summary: "手机 → 电脑")
         respond(s.conn, 200, json: ["ok": true])
         // 只差最后几块的哈希：后台算完再登记，不占 PUT 的墙钟时间

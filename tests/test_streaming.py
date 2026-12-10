@@ -24,6 +24,7 @@ import shutil
 import socket
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
 import urllib.parse
@@ -201,6 +202,17 @@ def no_tmp(server):
     return not list(server.root.rglob("*.netsync-tmp"))
 
 
+def tmp_count(server):
+    return len(list(server.root.rglob("*.netsync-tmp")))
+
+
+def send_body(sock, data, chunk=64 * 1024, delay=0.001):
+    for i in range(0, len(data), chunk):
+        sock.sendall(data[i:i + chunk])
+        if delay:
+            time.sleep(delay)
+
+
 class StreamingTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -253,6 +265,76 @@ class StreamingTests(unittest.TestCase):
         self.assertEqual(status, 400)
         self.assertEqual((self.server.root / "short.bin").read_bytes(), old)
         self.assertTrue(no_tmp(self.server))
+
+    def test_concurrent_put_same_path_keeps_one_complete_body(self):
+        """AC-22：同路径两个并发 PUT 互不破坏，最终文件等于完整的一方。"""
+        a = b"A" * (4 * 1024 * 1024)
+        b = b"B" * (5 * 1024 * 1024)
+        statuses = {}
+        barrier = threading.Barrier(2)
+
+        def upload(name, data):
+            with socket.create_connection(("127.0.0.1", self.server.port), timeout=30) as s:
+                s.sendall(put_head("race.bin", len(data)))
+                barrier.wait(timeout=10)
+                send_body(s, data)
+                statuses[name] = read_response(s)[0]
+
+        threads = [threading.Thread(target=upload, args=(name, data))
+                   for name, data in (("a", a), ("b", b))]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=30)
+            self.assertFalse(t.is_alive(), "并发 PUT 线程未结束")
+
+        self.assertEqual(statuses, {"a": 200, "b": 200})
+        final = (self.server.root / "race.bin").read_bytes()
+        self.assertIn(final, (a, b), "并发 PUT 产生了混合/截断内容")
+        self.assertTrue(no_tmp(self.server), "并发 PUT 后残留临时文件")
+        self.assertEqual(manifest(self.server)["race.bin"]["h"], sha256(final))
+
+    def test_aborting_one_concurrent_put_keeps_the_other(self):
+        """AC-22：中止一个上传不能删掉另一个的临时文件或破坏其结果。"""
+        a = b"A" * (8 * 1024 * 1024)
+        b = b"B" * (8 * 1024 * 1024)
+        a_sock = socket.create_connection(("127.0.0.1", self.server.port), timeout=30)
+        b_sock = None
+        try:
+            a_sock.sendall(put_head("race2.bin", len(a)))
+            a_sock.sendall(a[:1024 * 1024])
+            self._wait_tmp(1)
+
+            b_sock = socket.create_connection(("127.0.0.1", self.server.port), timeout=30)
+            b_sock.sendall(put_head("race2.bin", len(b)))
+            b_sock.sendall(b[:1024 * 1024])
+            # 等 B 的头/首块被串行队列处理并打开临时文件。
+            time.sleep(0.3)
+            before = tmp_count(self.server)
+            self.assertGreaterEqual(before, 1, "上传未创建临时文件")
+
+            # 让第一个上传带着未收满的 body 断开；它只能清理自己的临时文件。
+            a_sock.close()
+            deadline = time.time() + 3
+            while time.time() < deadline and tmp_count(self.server) >= before:
+                time.sleep(0.02)
+            self.assertLess(tmp_count(self.server), before, "中止的上传没有清理自己的临时文件")
+
+            send_body(b_sock, b[1024 * 1024:], delay=0)
+            status, _, body = read_response(b_sock)
+            self.assertEqual(status, 200, body)
+            self.assertEqual((self.server.root / "race2.bin").read_bytes(), b)
+            self.assertTrue(no_tmp(self.server))
+        finally:
+            a_sock.close()
+            if b_sock is not None:
+                b_sock.close()
+
+    def _wait_tmp(self, count):
+        deadline = time.time() + 3
+        while time.time() < deadline and tmp_count(self.server) < count:
+            time.sleep(0.02)
+        self.assertGreaterEqual(tmp_count(self.server), count, "上传未创建临时文件")
 
     def test_get_crosses_chunk_boundary(self):
         """AC-15：3MiB+偏移的文件，GET 的 CL 和字节完全一致。"""

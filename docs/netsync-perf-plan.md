@@ -163,12 +163,12 @@ EXTENSIONS  = db db-wal db-shm sqlite sqlite-wal sqlite-shm
   1. 头部阶段：只累积到 `\r\n\r\n`，上限 1MiB；解析 `Content-Length`。
      - PUT 且缺 `Content-Length` → 411，`conn.cancel()`。
      - `Content-Length > maxBodyBytes` → 413，`conn.cancel()`。
-  2. body 阶段：`safeURL` + `isIgnored` 通过后，在目标同目录打开 `<basename>.netsync-tmp`（`O_WRONLY|O_CREAT|O_TRUNC`, 0600），每个回调 `FileHandle.write`，同时 `SHA256.update`；累计 `received`。
+  2. body 阶段：`safeURL` + `isIgnored` 通过后，在目标同目录打开 `<basename>.<uuid>.netsync-tmp`（`O_WRONLY|O_CREAT|O_TRUNC`, 0600），每个回调 `FileHandle.write`，同时 `SHA256.update`；累计 `received`。
      - `received == length`：`close` → 设 `X-Mtime` → `rename(2)` 原子替换 → 更新哈希缓存 → 200。
      - EOF/连接错误/`received < length`：`close` + `unlink(tmp)` → 不碰目标；能回包则 400。
 - **绝不**在未收满时 rename；这条是数据完整性红线（Python 现状违反）。
 - GET：`sendHead`（只发 header，不拼 body）+ `FileHandle` 1MiB 循环 `conn.send(content:isComplete:)`；最后一块 `isComplete: true`。大小取 `attributesOfItem`，发送字节数与 `Content-Length` 一致。
-- 临时文件命名固定 `<basename>.netsync-tmp`：服务串行，不会同名冲突；Python 是线程模型，同名同路径并发本来也是 last-wins，且 T5 会加锁/校验。
+- 临时文件命名 `<basename>.<uuid>.netsync-tmp`：每次 PUT 唯一，同路径并发不会互相截断/删除；完成后各自 `rename(2)`，最终以最后完成的一次为准（last rename wins），两次都回 200。Python 是线程模型，T5 对齐同一命名与并发语义。
 - 上限：`maxBodyBytes = 8GiB`，可用环境变量 `NETSYNC_MAX_BODY_BYTES` 覆盖（仅测试用；默认值写死）。
 - 失败清理：任何 early return 都走 `defer { try? FileHandle.close(); if !committed { unlink(tmp) } }`。
 
@@ -180,7 +180,7 @@ EXTENSIONS  = db db-wal db-shm sqlite sqlite-wal sqlite-shm
 
 **风险**
 - 磁盘满：`write` 抛错 → 删临时文件 → 500，目标保持旧版本。
-- 连接在 rename 前断开：临时文件残留，但被忽略表覆盖；下次同路径 PUT 会 truncate。残留上限 = 失败次数 × 文件大小，可接受；不做自动清扫（避免误删用户文件）。
+- 连接在 rename 前断开：临时文件残留，但被忽略表覆盖；唯一名不会被下次同路径 PUT 复用/truncate，也就不会串到新上传。残留上限 = 失败次数 × 文件大小，可接受；不做自动清扫（避免误删用户文件）。
 - 8GiB 上限对手机视频足够；超限返回 413，客户端按失败重试，不破坏旧文件。
 
 ### 2.4 T4：NFC 归一化
@@ -241,7 +241,7 @@ EXTENSIONS  = db db-wal db-shm sqlite sqlite-wal sqlite-shm
 | A-9 | PUT 缺 Content-Length | 当作 0（现状） | 411 | **B** | 实测会把目标截成 0B 并 200，静默数据丢失 | A：任何不带 CL 的客户端都能清空文件 |
 | A-10 | 半截 PUT | rename 部分文件（Python 现状） | 删除临时文件 + 4xx | **B** | 半截文件带成功 mtime，会被当成已同步 | A：手机/网络抖动后文件内容静默损坏 |
 | A-11 | body 上限 | 无上限 | 8GiB | **8GiB** | 覆盖手机视频；防止单个请求打满磁盘 | 无上限：恶意/异常客户端可写满磁盘；上限过小：大视频失败 |
-| A-12 | 临时文件位置/命名 | 系统临时目录 + uuid | 目标目录 `<name>.netsync-tmp` | **B** | 同卷 rename 才原子；忽略表已覆盖该后缀 | A：跨卷 rename 非原子，失败会留半文件 |
+| A-12 | 临时文件位置/命名 | 系统临时目录 + uuid | 目标目录 `<name>.<uuid>.netsync-tmp` | **B** | 同卷 rename 才原子；唯一名避免同路径并发互删/互写；忽略表按 `.netsync-tmp` 后缀覆盖 | A：跨卷 rename 非原子，失败会留半文件 |
 | A-13 | NFC 方向 | NFC | NFD | **NFC** | Android/JSON/用户输入默认 NFC；Swift 访问文件仍可用 NFD，APFS 不敏感 | NFD：Android 需要额外转换，下载新文件仍会是 NFC，永远对不上 |
 | A-14 | Android 归一化后撞键 | 后写覆盖 | 保留第一个、跳过其余并告警 | **B** | 任何自动“解决”都会删用户文件；跳过是唯一不丢数据的选项 | A：静默覆盖其中一个文件 |
 | A-15 | 服务端清单读目录失败 | 返回空清单 | 500 | **500（现状）** | 空清单会让客户端按“远程删除”传播，必须让整轮失败 | 空清单：一次权限错误会删光手机对应目录 |
@@ -306,7 +306,7 @@ EXTENSIONS  = db db-wal db-shm sqlite sqlite-wal sqlite-shm
    - Java：`Normalizer.normalize(rel, Normalizer.Form.NFC)`
 2. **忽略判定**：`isIgnored(rel)` 语义与 §2.1 的表完全一致；`rel` 以 `/` 分隔、无前导 `/`、无 `.`/`..`；先归一化再判定。
 3. **哈希缓存 v2**：`{"v":2,"entries":{"<folderId>:<key>":[size,mtimeMs,ctimeMs,sha]}}`；加载只认 v2；写入必须 `atomic`（Swift `Data.write(.atomic)`，Python 临时文件 + `os.replace`）；同一进程同一时刻只允许一个写者（Swift 串行队列 / Python `Lock`）。
-4. **临时文件**：`<target basename>.netsync-tmp`，与目标同目录，0600；成功才 rename；失败必删；清单/上传/删除都忽略该后缀。
+4. **临时文件**：`<target basename>.<uuid>.netsync-tmp`，与目标同目录，0600；每次 PUT 唯一；成功才 rename；失败只删自己的临时文件；清单/上传/删除都忽略 `.netsync-tmp` 后缀。同一路径并发 PUT 各自独立写临时文件，互不取消，最终以最后完成的一次 rename 为准。
 5. **PUT 语义**：必须带 `Content-Length`（否则 411）；必须收满才 rename（否则 400 + 删临时文件）；成功 200 `{"ok":true}`；`X-Mtime` 单位 ms，可缺省（缺省则保留写入时间）。
 6. **DELETE 语义**：忽略路径 403；其余无论是否存在都 200 `{"ok":true}`。
 7. **GET 语义**：忽略路径允许；不存在 404；200 必须带准确的 `Content-Length`，`Content-Type: application/octet-stream`。
