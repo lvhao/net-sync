@@ -3,7 +3,7 @@ import Foundation
 // 无 GUI 的测试入口：用真实 SwiftServer 起一个服务，供 curl / 虚拟手机脚本验证。
 //
 //   swiftc -O macapp/app.swift macapp/server.swift macapp/syncpath.swift \
-//     tests/SwiftHarness/main.swift -o /tmp/netsync-harness
+//     macapp/hashcache.swift tests/SwiftHarness/main.swift -o /tmp/netsync-harness
 //   NETSYNC_STATE_DIR=$(mktemp -d) NETSYNC_TEST_FOLDER=/tmp/folder \
 //     NETSYNC_TEST_PORT=8899 NETSYNC_TEST_TOKEN=test-token /tmp/netsync-harness
 //
