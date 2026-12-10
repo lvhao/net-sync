@@ -26,9 +26,10 @@ enum SyncPath {
         "db", "db-wal", "db-shm", "sqlite", "sqlite-wal", "sqlite-shm",
     ]
 
-    /// T1 会把它实现成 NFC；T3 先保留原值，避免改变现有键。
+    /// 缓存键/清单键统一 NFC（跨端契约见 docs/netsync-perf-plan.md §6）。
+    /// 访问磁盘仍用原始 `rel`，不做改名。
     static func key(_ rel: String) -> String {
-        return rel
+        return rel.precomposedStringWithCanonicalMapping
     }
 
     static func isIgnored(_ rel: String) -> Bool {

@@ -19,6 +19,8 @@ final class SwiftServer {
     private var listener: NWListener?
     private var state: SyncState?
     private let queue = DispatchQueue(label: "netsync.server", qos: .userInitiated)
+    /// 只在 `queue` 内访问的清单哈希缓存（见 hashcache.swift）
+    private lazy var hashes = HashCache()
 
     func start(state: SyncState, port: UInt16) -> Bool {
         SwiftServer.shared = self
@@ -188,6 +190,7 @@ final class SwiftServer {
         case ("GET", "/api/manifest"):
             guard let folder = folder(query["folder"]) else { respond(conn, 404, json: ["error": "unknown folder"]); return }
             let files = manifest(folder)
+            hashes.saveIfDirty()
             if let err = lastError {
                 respond(conn, 500, json: ["error": err])
             } else {
@@ -229,6 +232,14 @@ final class SwiftServer {
                         [.modificationDate: Date(timeIntervalSince1970: ms / 1000)],
                         ofItemAtPath: url.path)
                 }
+                // 本次写入字节的哈希；写盘 + 回写 mtime 之后再取 stat，缓存代际才准
+                let sha = SHA256.hash(data: body)
+                    .map { String(format: "%02x", $0) }.joined()
+                if let st = HashCache.stat(url) {
+                    hashes.record(folderId: folder.id, rel: SyncPath.key(rel),
+                                  sha: sha, stat: st)
+                }
+                hashes.saveIfDirty()
                 respond(conn, 200, json: ["ok": true])
             } catch {
                 respond(conn, 500, json: ["error": "write failed"])
@@ -244,6 +255,8 @@ final class SwiftServer {
                 respond(conn, 403, json: ["error": "ignored path"]); return
             }
             try? FileManager.default.removeItem(at: url)
+            hashes.remove(folderId: folder.id, rel: SyncPath.key(rel))
+            hashes.saveIfDirty()
             respond(conn, 200, json: ["ok": true])
 
         default:
@@ -463,29 +476,30 @@ final class SwiftServer {
                     stack.append((url, rel))
                     continue
                 }
-                let size = values?.fileSize ?? 0
-                let mtime = values?.contentModificationDate ?? Date(timeIntervalSince1970: 0)
-                out.append([
-                    "p": rel,
-                    "s": size,
-                    "m": Int(mtime.timeIntervalSince1970 * 1000),
-                    "h": sha256(url) ?? "",
-                ])
+                // 普通文件走缓存：size + mtime + ctime 全等才算命中；
+                // lstat 失败（含符号链接）不缓存，保持旧行为现算。
+                if let st = HashCache.stat(url) {
+                    let h = hashes.hash(folderId: folder.id, rel: SyncPath.key(rel),
+                                        url: url, stat: st) ?? ""
+                    out.append([
+                        "p": rel,
+                        "s": Int(st.size),
+                        "m": Int(st.mtimeMs),
+                        "h": h,
+                    ])
+                } else {
+                    let size = values?.fileSize ?? 0
+                    let mtime = values?.contentModificationDate ?? Date(timeIntervalSince1970: 0)
+                    out.append([
+                        "p": rel,
+                        "s": size,
+                        "m": Int(mtime.timeIntervalSince1970 * 1000),
+                        "h": HashCache.sha256(url) ?? "",
+                    ])
+                }
             }
         }
         return out
-    }
-
-    private func sha256(_ url: URL) -> String? {
-        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
-        defer { try? handle.close() }
-        var hasher = SHA256()
-        while true {
-            let chunk = try? handle.read(upToCount: 1 << 20) ?? Data()
-            guard let chunk, !chunk.isEmpty else { break }
-            hasher.update(data: chunk)
-        }
-        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
     // ---------------------------------------------------------------- 响应
