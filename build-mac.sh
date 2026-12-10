@@ -18,7 +18,7 @@ if [ -f out/netsync.apk ]; then
 fi
 
 swiftc -O -o "$APP/Contents/MacOS/NetSync" \
-  macapp/main.swift macapp/app.swift macapp/server.swift
+  macapp/main.swift macapp/app.swift macapp/server.swift macapp/syncpath.swift
 
 codesign --force --sign - "$APP"
 echo "已生成 $APP"

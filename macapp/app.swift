@@ -96,9 +96,15 @@ func baseDir() -> URL {
         .deletingLastPathComponent()
 }
 
-let dataDir = URL(fileURLWithPath: NSHomeDirectory())
-    .appendingPathComponent("Library/Application Support/NetSync")
-let stateDir = dataDir
+let stateDir: URL = {
+    // 测试/多实例用 NETSYNC_STATE_DIR 覆盖；NSHomeDirectory() 不读 HOME
+    if let override = ProcessInfo.processInfo.environment["NETSYNC_STATE_DIR"],
+       !override.isEmpty {
+        return URL(fileURLWithPath: override, isDirectory: true)
+    }
+    return URL(fileURLWithPath: NSHomeDirectory())
+        .appendingPathComponent("Library/Application Support/NetSync")
+}()
 let configURL = stateDir.appendingPathComponent("config.json")
 
 func loadState() -> SyncState? {

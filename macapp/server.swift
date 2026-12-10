@@ -20,25 +20,6 @@ final class SwiftServer {
     private var state: SyncState?
     private let queue = DispatchQueue(label: "netsync.server", qos: .userInitiated)
 
-    private static let skipDirs: Set<String> = [
-        ".git", ".obsidian", ".smart-env", ".netsync", ".cursor", ".claude",
-        ".agents", ".copilot", "copilot", "node_modules", "__pycache__", ".venv",
-        "videos",
-    ]
-
-    private static let ignoreSuffixes = [
-        ".part", ".netsync-tmp", ".conflict-", ".sync-conflict-",
-    ]
-
-    private static let ignoreNames: Set<String> = [
-        ".DS_Store", ".AppleDouble", ".LSOverride", ".netsync-state", ".netsync-sent",
-    ]
-
-    /// 数据库文件默认不同步：运行中的 SQLite/WAL 无法安全传输
-    private static let ignoreExtensions: Set<String> = [
-        "db", "db-wal", "db-shm", "sqlite", "sqlite-wal", "sqlite-shm",
-    ]
-
     func start(state: SyncState, port: UInt16) -> Bool {
         SwiftServer.shared = self
         self.state = state
@@ -233,6 +214,10 @@ final class SwiftServer {
                   let url = safeURL(folder, rel) else {
                 respond(conn, 400, json: ["error": "bad path"]); return
             }
+            // 旧客户端仍可能上传忽略路径；在建目录/临时文件之前拒绝
+            if SyncPath.isIgnored(rel) {
+                respond(conn, 403, json: ["error": "ignored path"]); return
+            }
             try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(),
                                                      withIntermediateDirectories: true)
             do {
@@ -254,6 +239,9 @@ final class SwiftServer {
                   let rel = query["p"],
                   let url = safeURL(folder, rel) else {
                 respond(conn, 400, json: ["error": "bad path"]); return
+            }
+            if SyncPath.isIgnored(rel) {
+                respond(conn, 403, json: ["error": "ignored path"]); return
             }
             try? FileManager.default.removeItem(at: url)
             respond(conn, 200, json: ["ok": true])
@@ -409,9 +397,13 @@ final class SwiftServer {
     }
 
     private func safeURL(_ folder: Folder, _ rel: String) -> URL? {
+        guard !rel.isEmpty, !rel.hasPrefix("/") else { return nil }
         let base = URL(fileURLWithPath: folder.path).standardizedFileURL
         let target = URL(fileURLWithPath: rel, relativeTo: base).standardizedFileURL
-        guard target.path.hasPrefix(base.path) else { return nil }
+        // 必须严格位于文件夹内：/a/b 不能放行 /a/bc；空路径/`.` 解析成根目录本身也拒绝
+        let basePath = base.path
+        let prefix = basePath.hasSuffix("/") ? basePath : basePath + "/"
+        guard target.path != basePath, target.path.hasPrefix(prefix) else { return nil }
         return target
     }
 
@@ -440,10 +432,7 @@ final class SwiftServer {
             for url in entries {
                 let name = url.lastPathComponent
                 let rel = prefix.isEmpty ? name : prefix + "/" + name
-                if SwiftServer.skipDirs.contains(name) || SwiftServer.skipDirs.contains(rel) { continue }
-                if SwiftServer.ignoreSuffixes.contains(where: { name.contains($0) }) { continue }
-                if SwiftServer.ignoreNames.contains(name) || SwiftServer.ignoreNames.contains(rel) { continue }
-                if SwiftServer.ignoreExtensions.contains(url.pathExtension.lowercased()) { continue }
+                if SyncPath.isIgnored(rel) { continue }
                 let isDir = (try? url.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory ?? false
                 if isDir { stack.append((url, rel)) } else { n += 1 }
             }
@@ -468,10 +457,7 @@ final class SwiftServer {
             for url in entries {
                 let name = url.lastPathComponent
                 let rel = prefix.isEmpty ? name : prefix + "/" + name
-                if SwiftServer.skipDirs.contains(name) || SwiftServer.skipDirs.contains(rel) { continue }
-                if SwiftServer.ignoreSuffixes.contains(where: { name.contains($0) }) { continue }
-                if SwiftServer.ignoreNames.contains(name) || SwiftServer.ignoreNames.contains(rel) { continue }
-                if SwiftServer.ignoreExtensions.contains(url.pathExtension.lowercased()) { continue }
+                if SyncPath.isIgnored(rel) { continue }
                 let values = try? url.resourceValues(forKeys: Set(keys))
                 if values?.isDirectory == true {
                     stack.append((url, rel))

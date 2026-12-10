@@ -365,10 +365,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
         folder = self._folder()
         if not folder:
             return
+        rel = (qs.get("p") or [""])[0]
         try:
-            target = safe_target(folder, (qs.get("p") or [""])[0])
+            target = safe_target(folder, rel)
         except ValueError:
             return self._json(400, {"error": "bad path"})
+        if ignored(rel, patterns_for(folder)):
+            return self._json(403, {"error": "ignored path"})
 
         length = int(self.headers.get("Content-Length", "0"))
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -400,10 +403,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
         folder = self._folder()
         if not folder:
             return
+        rel = (qs.get("p") or [""])[0]
         try:
-            target = safe_target(folder, (qs.get("p") or [""])[0])
+            target = safe_target(folder, rel)
         except ValueError:
             return self._json(400, {"error": "bad path"})
+        if ignored(rel, patterns_for(folder)):
+            return self._json(403, {"error": "ignored path"})
         if target.is_file():
             target.unlink()
         return self._json(200, {"ok": True})
