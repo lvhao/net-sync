@@ -25,6 +25,11 @@ final class SwiftServer {
     private let queue = DispatchQueue(label: "netsync.server", qos: .userInitiated)
     /// 只在 `queue` 内访问的清单哈希缓存（见 hashcache.swift）
     private lazy var hashes = HashCache()
+    /// PUT body 的增量 SHA-256 在独立串行队列推进，与收包/落盘重叠。
+    /// 回 200 不等哈希收尾，只等 body 落盘；哈希在后台补齐后登记缓存。
+    private let hashQueue = DispatchQueue(label: "netsync.hash", qos: .userInitiated)
+    /// 同时在哈希队列里的块数上限，超限就暂停 receive，避免整文件堆在内存里。
+    private static let maxPendingHashes = 4
 
     /// 头部阶段缓冲上限；body 按 Content-Length 流式落盘，不再进内存。
     private static let maxHeaderBytes = 1 << 20
@@ -276,6 +281,14 @@ final class SwiftServer {
         var hasher = SHA256()
         var received: Int64 = 0
         var finished = false
+        /// 已交给 hashQueue、尚未回传完成的块数；只在 `queue` 上读写。
+        var pendingHashes = 0
+        /// 因 pendingHashes 达到上限而暂停的 receive，等哈希追上来再续。
+        var wantReceive = false
+        /// 已 rename、已回 200；哈希可能还在后台补最后几块。
+        var committed = false
+        /// 提交时的 stat，后台哈希完成后按它登记缓存。
+        var commitStat: HashCache.Stat?
 
         init(conn: NWConnection, folderId: String, relKey: String, target: URL, tmp: URL,
              length: Int64, mtimeMs: Double?, device: String, handle: FileHandle,
@@ -348,23 +361,32 @@ final class SwiftServer {
             let remaining = s.length - s.received
             let take = Int(min(Int64(data.count), remaining))
             if take > 0 {
-                let chunk = Data(data.prefix(take))
+                // 直接写/哈希 slice，避免 `Data(...)` 把每个 1MiB 块再拷一遍
+                let chunk = data.prefix(take)
                 do {
                     try s.handle.write(contentsOf: chunk)
                 } catch {
                     uploadFinish(s, status: 500, error: "write failed")
                     return
                 }
-                s.hasher.update(data: chunk)
+                s.pendingHashes += 1
+                hashQueue.async { [weak self] in
+                    s.hasher.update(data: chunk)
+                    guard let self else { return }
+                    self.queue.async { self.hashDone(s) }
+                }
                 s.received += Int64(take)
             }
         }
         if s.received == s.length {
+            // body 已收满：先落盘/回包，剩余哈希在后台收尾（有上限，不会堆积）
             uploadCommit(s)
         } else if isDone {
             uploadFinish(s, status: 400, error: "incomplete body")
-        } else {
+        } else if s.pendingHashes < Self.maxPendingHashes {
             uploadReceiveMore(s)
+        } else {
+            s.wantReceive = true
         }
     }
 
@@ -383,6 +405,35 @@ final class SwiftServer {
         }
     }
 
+    /// 一个块的哈希完成；回到 `queue` 后续收包或提交。
+    private func hashDone(_ s: UploadState) {
+        s.pendingHashes -= 1
+        if s.committed {
+            if s.pendingHashes == 0 { finalizeHashes(s) }
+        } else if !s.finished && s.wantReceive && s.pendingHashes < Self.maxPendingHashes {
+            s.wantReceive = false
+            uploadReceiveMore(s)
+        }
+    }
+
+    /// 在 hashQueue 上收尾（只让该队列碰 hasher），再回 `queue` 登记缓存。
+    /// 哈希是后台补的，不能拖慢 PUT 的 200；登记用提交时的 stat，
+    /// 期间文件被再次 PUT 替换也不会把旧哈希记到新内容上。
+    private func finalizeHashes(_ s: UploadState) {
+        hashQueue.async { [weak self] in
+            let sha = s.hasher.finalize().map { String(format: "%02x", $0) }.joined()
+            guard let self else { return }
+            self.queue.async {
+                // 后台哈希期间文件可能被再次 PUT/DELETE；stat 变了就不登记旧内容
+                guard let st = s.commitStat, let now = HashCache.stat(s.target),
+                      now.size == st.size, now.mtimeMs == st.mtimeMs,
+                      now.ctimeMs == st.ctimeMs else { return }
+                s.hashes.record(folderId: s.folderId, rel: s.relKey, sha: sha, stat: st)
+                s.hashes.saveIfDirty()
+            }
+        }
+    }
+
     /// 收满 Content-Length 才走到这里；rename 在同卷上是原子的。
     private func uploadCommit(_ s: UploadState) {
         guard !s.finished else { return }
@@ -398,14 +449,12 @@ final class SwiftServer {
             respond(s.conn, 500, json: ["error": "write failed"])
             return
         }
-        // 用本次写入字节的哈希 + rename 后的 stat 登记，T1 缓存无需重读文件
-        let sha = s.hasher.finalize().map { String(format: "%02x", $0) }.joined()
-        if let st = HashCache.stat(s.target) {
-            s.hashes.record(folderId: s.folderId, rel: s.relKey, sha: sha, stat: st)
-        }
-        s.hashes.saveIfDirty()
+        s.committed = true
+        s.commitStat = HashCache.stat(s.target)
         SwiftServer.noteSync(device: s.device, folder: s.folderId, summary: "手机 → 电脑")
         respond(s.conn, 200, json: ["ok": true])
+        // 只差最后几块的哈希：后台算完再登记，不占 PUT 的墙钟时间
+        if s.pendingHashes == 0 { finalizeHashes(s) }
     }
 
     /// 失败/中断：关描述符、删临时文件，目标文件绝不碰。
