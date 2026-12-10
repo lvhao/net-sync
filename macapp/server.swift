@@ -2,6 +2,10 @@ import Foundation
 import Network
 import CryptoKit
 
+#if canImport(Darwin)
+import Darwin
+#endif
+
 /// App 内嵌的极简 HTTP 服务。直接由 App 进程处理文件，
 /// 因此只需要 App 本身拿到文件夹访问权限，不存在子进程继承问题。
 final class SwiftServer {
@@ -21,6 +25,18 @@ final class SwiftServer {
     private let queue = DispatchQueue(label: "netsync.server", qos: .userInitiated)
     /// 只在 `queue` 内访问的清单哈希缓存（见 hashcache.swift）
     private lazy var hashes = HashCache()
+
+    /// 头部阶段缓冲上限；body 按 Content-Length 流式落盘，不再进内存。
+    private static let maxHeaderBytes = 1 << 20
+    /// 单请求 body 上限；仅测试用 NETSYNC_MAX_BODY_BYTES 覆盖，默认写死。
+    private static let defaultMaxBodyBytes: Int64 = 8 << 30
+    private var maxBodyBytes: Int64 {
+        if let raw = ProcessInfo.processInfo.environment["NETSYNC_MAX_BODY_BYTES"],
+           let n = Int64(raw), n >= 0 {
+            return n
+        }
+        return Self.defaultMaxBodyBytes
+    }
 
     func start(state: SyncState, port: UInt16) -> Bool {
         SwiftServer.shared = self
@@ -59,10 +75,13 @@ final class SwiftServer {
 
     private func handle(_ conn: NWConnection) {
         conn.start(queue: queue)
-        receive(conn, buffer: Data())
+        receiveHead(conn, buffer: Data())
     }
 
-    private func receive(_ conn: NWConnection, buffer: Data) {
+    /// 第一阶段：只累积到 `\r\n\r\n`，上限 1MiB。
+    /// 非 PUT 请求的 body 不参与路由（现有端点都不读 body）；
+    /// PUT 把已收到的剩余字节交给流式 body 阶段。
+    private func receiveHead(_ conn: NWConnection, buffer: Data) {
         conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isDone, error in
             guard let self else { return }
             if error != nil { conn.cancel(); return }
@@ -70,49 +89,29 @@ final class SwiftServer {
             if let data { buf.append(data) }
 
             if let headerEnd = buf.range(of: Data("\r\n\r\n".utf8)) {
-                let head = String(decoding: buf[..<headerEnd.lowerBound], as: UTF8.self)
-                let bodyStart = headerEnd.upperBound
-                let length = self.contentLength(head)
-                if buf.count - bodyStart >= length {
-                    let body = buf.subdata(in: bodyStart..<(bodyStart + length))
-                    self.route(conn, head: head, body: body)
+                guard headerEnd.lowerBound <= Self.maxHeaderBytes else {
+                    self.respond(conn, 400, json: ["error": "header too large"])
                     return
                 }
-            } else if buf.count > 1_000_000 {
-                conn.cancel()
+                let head = String(decoding: buf[..<headerEnd.lowerBound], as: UTF8.self)
+                let leftover = buf.subdata(in: headerEnd.upperBound..<buf.count)
+                self.beginRequest(conn, head: head, leftover: leftover, isDone: isDone)
+                return
+            }
+            if buf.count > Self.maxHeaderBytes {
+                self.respond(conn, 400, json: ["error": "header too large"])
                 return
             }
             if isDone { conn.cancel(); return }
-            self.receive(conn, buffer: buf)
+            self.receiveHead(conn, buffer: buf)
         }
     }
 
-    private func contentLength(_ head: String) -> Int {
-        for line in head.split(separator: "\r\n") {
-            let parts = line.split(separator: ":", maxSplits: 1)
-            if parts.count == 2, parts[0].lowercased() == "content-length" {
-                return Int(parts[1].trimmingCharacters(in: .whitespaces)) ?? 0
-            }
-        }
-        return 0
-    }
-
-    private func header(_ head: String, _ name: String) -> String? {
-        for line in head.split(separator: "\r\n") {
-            let parts = line.split(separator: ":", maxSplits: 1)
-            if parts.count == 2, parts[0].lowercased() == name.lowercased() {
-                return parts[1].trimmingCharacters(in: .whitespaces)
-            }
-        }
-        return nil
-    }
-
-    // ---------------------------------------------------------------- 路由
-
-    private func route(_ conn: NWConnection, head: String, body: Data) {
+    /// 解析请求行后分流：PUT /api/file 走流式上传，其余沿用一次性路由。
+    private func beginRequest(_ conn: NWConnection, head: String, leftover: Data, isDone: Bool) {
         let firstLine = head.split(separator: "\r\n").first.map(String.init) ?? ""
         let parts = firstLine.split(separator: " ")
-        guard parts.count >= 2 else { respond(conn, 400, json: ["error": "bad request"]); return }
+        guard parts.count >= 2 else { self.respond(conn, 400, json: ["error": "bad request"]); return }
         let method = String(parts[0])
         let rawPath = String(parts[1])
         let comps = rawPath.split(separator: "?", maxSplits: 1)
@@ -128,6 +127,28 @@ final class SwiftServer {
                 }
             }
         }
+
+        if method == "PUT", path == "/api/file" {
+            self.putRequest(conn, head: head, query: query, leftover: leftover, isDone: isDone)
+            return
+        }
+        self.route(conn, head: head, method: method, path: path, query: query)
+    }
+
+    private func header(_ head: String, _ name: String) -> String? {
+        for line in head.split(separator: "\r\n") {
+            let parts = line.split(separator: ":", maxSplits: 1)
+            if parts.count == 2, parts[0].lowercased() == name.lowercased() {
+                return parts[1].trimmingCharacters(in: .whitespaces)
+            }
+        }
+        return nil
+    }
+
+    // ---------------------------------------------------------------- 路由
+
+    private func route(_ conn: NWConnection, head: String, method: String, path: String,
+                       query: [String: String]) {
 
         // 安装页 / 配对落地页 / APK 下载不需要令牌：手机还没装 App 时也能用
         if method == "GET", path == "/pair" {
@@ -149,17 +170,7 @@ final class SwiftServer {
             return
         }
 
-        if header(head, "X-Sync-Token") != state?.token {
-            respond(conn, 403, json: ["error": "bad token"])
-            return
-        }
-        touchDevice(head)
-
-        // Mac 端可以对单台设备暂停同步
-        if let device = header(head, "X-Device-Id"), state?.paused?[device] == true {
-            respond(conn, 423, json: ["error": "paused", "message": "电脑端已暂停这台设备的同步"])
-            return
-        }
+        guard authorize(conn, head: head) else { return }
 
         switch (method, path) {
         case ("GET", "/api/ping"):
@@ -200,50 +211,13 @@ final class SwiftServer {
             }
 
         case ("GET", "/api/file"):
-            guard let folder = folder(query["folder"]),
-                  let rel = query["p"],
-                  let url = safeURL(folder, rel),
-                  let data = FileManager.default.contents(atPath: url.path) else {
-                respond(conn, 404, json: ["error": "not found"]); return
-            }
-            sendRaw(conn, status: 200, headers: [
-                "Content-Type": "application/octet-stream",
-                "Content-Length": "\(data.count)",
-            ], body: data)
-
-        case ("PUT", "/api/file"):
+            // GET 不改变两端状态，忽略路径也允许读取（方案 A-4）
             guard let folder = folder(query["folder"]),
                   let rel = query["p"],
                   let url = safeURL(folder, rel) else {
-                respond(conn, 400, json: ["error": "bad path"]); return
+                respond(conn, 404, json: ["error": "not found"]); return
             }
-            // 旧客户端仍可能上传忽略路径；在建目录/临时文件之前拒绝
-            if SyncPath.isIgnored(rel) {
-                respond(conn, 403, json: ["error": "ignored path"]); return
-            }
-            try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(),
-                                                     withIntermediateDirectories: true)
-            do {
-                try body.write(to: url, options: .atomic)
-                let dev = header(head, "X-Device-Id") ?? "unknown"
-                SwiftServer.noteSync(device: dev, folder: folder.id, summary: "手机 → 电脑")
-                if let m = header(head, "X-Mtime"), let ms = Double(m) {
-                    try? FileManager.default.setAttributes(
-                        [.modificationDate: Date(timeIntervalSince1970: ms / 1000)],
-                        ofItemAtPath: url.path)
-                }
-                // 本次写入字节的哈希；写盘 + 回写 mtime 之后再取 stat，缓存代际才准
-                let sha = SHA256.hash(data: body)
-                    .map { String(format: "%02x", $0) }.joined()
-                if let st = HashCache.stat(url) {
-                    hashes.record(folderId: folder.id, rel: SyncPath.key(rel),
-                                  sha: sha, stat: st)
-                }
-                hashes.saveIfDirty()
-                respond(conn, 200, json: ["ok": true])
-            } catch {
-                respond(conn, 500, json: ["error": "write failed"])
-            }
+            sendFile(conn, url: url)
 
         case ("DELETE", "/api/file"):
             guard let folder = folder(query["folder"]),
@@ -267,6 +241,236 @@ final class SwiftServer {
     private func folder(_ id: String?) -> Folder? {
         guard let id, let state else { return nil }
         return state.folders.first { $0.id == id && ($0.enabled ?? true) }
+    }
+
+    /// 鉴权 + 设备活跃 + 暂停。返回 false 表示已回包。
+    private func authorize(_ conn: NWConnection, head: String) -> Bool {
+        if header(head, "X-Sync-Token") != state?.token {
+            respond(conn, 401, json: ["error": "bad token"])
+            return false
+        }
+        touchDevice(head)
+
+        // Mac 端可以对单台设备暂停同步
+        if let device = header(head, "X-Device-Id"), state?.paused?[device] == true {
+            respond(conn, 423, json: ["error": "paused", "message": "电脑端已暂停这台设备的同步"])
+            return false
+        }
+        return true
+    }
+
+    // ---------------------------------------------------------------- 上传（流式）
+
+    /// 一次 PUT 的 body 阶段状态。只活在 `queue` 上；收满 length 前不 rename。
+    private final class UploadState {
+        let conn: NWConnection
+        let folderId: String
+        let relKey: String
+        let target: URL
+        let tmp: URL
+        let length: Int64
+        let mtimeMs: Double?
+        let device: String
+        let handle: FileHandle
+        let hashes: HashCache
+        var hasher = SHA256()
+        var received: Int64 = 0
+        var finished = false
+
+        init(conn: NWConnection, folderId: String, relKey: String, target: URL, tmp: URL,
+             length: Int64, mtimeMs: Double?, device: String, handle: FileHandle,
+             hashes: HashCache) {
+            self.conn = conn
+            self.folderId = folderId
+            self.relKey = relKey
+            self.target = target
+            self.tmp = tmp
+            self.length = length
+            self.mtimeMs = mtimeMs
+            self.device = device
+            self.handle = handle
+            self.hashes = hashes
+        }
+
+        deinit {
+            // 任何漏网的提前释放也不能留下半截文件或打开的描述符
+            guard !finished else { return }
+            try? handle.close()
+            unlink(tmp.path)
+        }
+    }
+
+    private func putRequest(_ conn: NWConnection, head: String, query: [String: String],
+                            leftover: Data, isDone: Bool) {
+        guard authorize(conn, head: head) else { return }
+        guard let folder = folder(query["folder"]),
+              let rel = query["p"],
+              let url = safeURL(folder, rel) else {
+            respond(conn, 400, json: ["error": "bad path"]); return
+        }
+        // 旧客户端仍可能上传忽略路径；在建目录/临时文件之前拒绝（T3 AC-2）
+        if SyncPath.isIgnored(rel) {
+            respond(conn, 403, json: ["error": "ignored path"]); return
+        }
+        // 先做路径/忽略策略判断，再要求长度：忽略路径永远回 403 而不是 411
+        guard let rawLength = header(head, "Content-Length"),
+              let length = Int64(rawLength), length >= 0 else {
+            respond(conn, 411, json: ["error": "length required"]); return
+        }
+        guard length <= maxBodyBytes else {
+            respond(conn, 413, json: ["error": "body too large"]); return
+        }
+
+        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(),
+                                                 withIntermediateDirectories: true)
+        let tmp = URL(fileURLWithPath: url.path + ".netsync-tmp")
+        let fd = open(tmp.path, O_WRONLY | O_CREAT | O_TRUNC, 0o600)
+        guard fd >= 0 else {
+            respond(conn, 500, json: ["error": "write failed"]); return
+        }
+        let upload = UploadState(
+            conn: conn,
+            folderId: folder.id,
+            relKey: SyncPath.key(rel),
+            target: url,
+            tmp: tmp,
+            length: length,
+            mtimeMs: header(head, "X-Mtime").flatMap { Double($0) },
+            device: header(head, "X-Device-Id") ?? "unknown",
+            handle: FileHandle(fileDescriptor: fd, closeOnDealloc: false),
+            hashes: hashes)
+        uploadConsume(upload, data: leftover, isDone: isDone)
+    }
+
+    private func uploadConsume(_ s: UploadState, data: Data, isDone: Bool) {
+        guard !s.finished else { return }
+        if !data.isEmpty {
+            let remaining = s.length - s.received
+            let take = Int(min(Int64(data.count), remaining))
+            if take > 0 {
+                let chunk = Data(data.prefix(take))
+                do {
+                    try s.handle.write(contentsOf: chunk)
+                } catch {
+                    uploadFinish(s, status: 500, error: "write failed")
+                    return
+                }
+                s.hasher.update(data: chunk)
+                s.received += Int64(take)
+            }
+        }
+        if s.received == s.length {
+            uploadCommit(s)
+        } else if isDone {
+            uploadFinish(s, status: 400, error: "incomplete body")
+        } else {
+            uploadReceiveMore(s)
+        }
+    }
+
+    private func uploadReceiveMore(_ s: UploadState) {
+        guard !s.finished else { return }
+        let remaining = s.length - s.received
+        guard remaining > 0 else { uploadCommit(s); return }
+        let want = Int(min(Int64(1 << 20), remaining))
+        s.conn.receive(minimumIncompleteLength: 1, maximumLength: want) { [weak self] data, _, isDone, error in
+            guard let self else { return }
+            if error != nil {
+                self.uploadFinish(s, status: 400, error: "connection lost")
+                return
+            }
+            self.uploadConsume(s, data: data ?? Data(), isDone: isDone)
+        }
+    }
+
+    /// 收满 Content-Length 才走到这里；rename 在同卷上是原子的。
+    private func uploadCommit(_ s: UploadState) {
+        guard !s.finished else { return }
+        s.finished = true
+        try? s.handle.close()
+        if let ms = s.mtimeMs {
+            try? FileManager.default.setAttributes(
+                [.modificationDate: Date(timeIntervalSince1970: ms / 1000)],
+                ofItemAtPath: s.tmp.path)
+        }
+        guard rename(s.tmp.path, s.target.path) == 0 else {
+            unlink(s.tmp.path)
+            respond(s.conn, 500, json: ["error": "write failed"])
+            return
+        }
+        // 用本次写入字节的哈希 + rename 后的 stat 登记，T1 缓存无需重读文件
+        let sha = s.hasher.finalize().map { String(format: "%02x", $0) }.joined()
+        if let st = HashCache.stat(s.target) {
+            s.hashes.record(folderId: s.folderId, rel: s.relKey, sha: sha, stat: st)
+        }
+        s.hashes.saveIfDirty()
+        SwiftServer.noteSync(device: s.device, folder: s.folderId, summary: "手机 → 电脑")
+        respond(s.conn, 200, json: ["ok": true])
+    }
+
+    /// 失败/中断：关描述符、删临时文件，目标文件绝不碰。
+    private func uploadFinish(_ s: UploadState, status: Int, error: String) {
+        guard !s.finished else { return }
+        s.finished = true
+        try? s.handle.close()
+        unlink(s.tmp.path)
+        respond(s.conn, status, json: ["error": error])
+    }
+
+    // ---------------------------------------------------------------- 下载（流式）
+
+    /// GET：header 只发一次，body 按 1MiB 循环读文件；Content-Length 取实际文件大小。
+    private func sendFile(_ conn: NWConnection, url: URL) {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              (attrs[.type] as? FileAttributeType) == .typeRegular,
+              let size = (attrs[.size] as? NSNumber)?.int64Value,
+              let handle = try? FileHandle(forReadingFrom: url) else {
+            respond(conn, 404, json: ["error": "not found"])
+            return
+        }
+        let head = "HTTP/1.1 200 OK\r\n"
+            + "Content-Type: application/octet-stream\r\n"
+            + "Content-Length: \(size)\r\n"
+            + "Connection: close\r\n\r\n"
+        if size == 0 {
+            try? handle.close()
+            conn.send(content: Data(head.utf8), contentContext: .defaultMessage, isComplete: true,
+                      completion: .contentProcessed { _ in conn.cancel() })
+            return
+        }
+        conn.send(content: Data(head.utf8), contentContext: .defaultMessage, isComplete: false,
+                  completion: .contentProcessed { _ in })
+        streamFile(conn, handle: handle, remaining: size)
+    }
+
+    private func streamFile(_ conn: NWConnection, handle: FileHandle, remaining: Int64) {
+        guard remaining > 0 else {
+            try? handle.close()
+            conn.cancel()
+            return
+        }
+        let want = Int(min(Int64(1 << 20), remaining))
+        guard let chunk = try? handle.read(upToCount: want), !chunk.isEmpty else {
+            // 文件被截断/读失败：声明长度已无法补足，断开让客户端判错
+            try? handle.close()
+            conn.cancel()
+            return
+        }
+        let isLast = Int64(chunk.count) >= remaining
+        conn.send(content: chunk, contentContext: .defaultMessage, isComplete: isLast,
+                  completion: .contentProcessed { [weak self] error in
+            if error != nil {
+                try? handle.close()
+                conn.cancel()
+                return
+            }
+            if isLast {
+                try? handle.close()
+                conn.cancel()
+            } else {
+                self?.streamFile(conn, handle: handle, remaining: remaining - Int64(chunk.count))
+            }
+        })
     }
 
     /// 手机没装 App 时，用浏览器打开 http://<mac-ip>:8765/install 就能下载并配对。
