@@ -5,6 +5,7 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.security.MessageDigest;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -67,6 +68,45 @@ public class SyncEngine {
         }
     }
 
+    // 与 Mac/Python 端同一张忽略表（docs/netsync-perf-plan.md §2.1）。
+    // 目录名匹配任意一层 component，其余规则只匹配 basename，大小写敏感。
+    private static final Set<String> IGNORED_DIRS = new HashSet<>(Arrays.asList(
+            ".git", ".obsidian", ".smart-env", ".netsync", ".cursor", ".claude",
+            ".agents", ".copilot", "copilot", "node_modules", "__pycache__", ".venv",
+            "videos"));
+    private static final Set<String> IGNORED_NAMES = new HashSet<>(Arrays.asList(
+            ".DS_Store", ".AppleDouble", ".LSOverride", ".netsync-state", ".netsync-sent"));
+    private static final String[] IGNORED_PREFIXES = {"._"};
+    private static final String[] IGNORED_SUFFIXES = {".part", ".netsync-tmp", ".swp", ".swo", "~"};
+    private static final String[] IGNORED_INFIXES = {".conflict-", ".sync-conflict-"};
+    private static final Set<String> IGNORED_EXTENSIONS = new HashSet<>(Arrays.asList(
+            "db", "db-wal", "db-shm", "sqlite", "sqlite-wal", "sqlite-shm"));
+
+    static boolean isIgnored(String rel) {
+        String[] parts = rel.split("/");
+        if (parts.length == 0) return false;
+        for (String part : parts) {
+            if (IGNORED_DIRS.contains(part)) return true;
+        }
+        String name = parts[parts.length - 1];
+        if (IGNORED_NAMES.contains(name)) return true;
+        for (String prefix : IGNORED_PREFIXES) {
+            if (name.startsWith(prefix)) return true;
+        }
+        for (String suffix : IGNORED_SUFFIXES) {
+            if (name.endsWith(suffix)) return true;
+        }
+        for (String infix : IGNORED_INFIXES) {
+            if (name.contains(infix)) return true;
+        }
+        int dot = name.lastIndexOf('.');
+        if (dot >= 0 && dot < name.length() - 1
+                && IGNORED_EXTENSIONS.contains(name.substring(dot + 1))) {
+            return true;
+        }
+        return false;
+    }
+
     private Map<String, File> scanLocal() {
         Map<String, File> out = new HashMap<>();
         if (!root.isDirectory()) return out;
@@ -79,10 +119,8 @@ public class SyncEngine {
         if (items == null) return;
         for (File f : items) {
             String name = f.getName();
-            if (name.startsWith(".netsync-") || name.endsWith(".part") || name.endsWith(".netsync-tmp")) {
-                continue;
-            }
             String rel = prefix.isEmpty() ? name : prefix + "/" + name;
+            if (isIgnored(rel)) continue;
             if (f.isDirectory()) {
                 collect(f, rel, out);
             } else if (f.isFile()) {
@@ -103,6 +141,10 @@ public class SyncEngine {
 
         Map<String, File> local = scanLocal();
         Map<String, SyncState.Entry> base = SyncState.load(root);
+        // 旧基线里的忽略路径不再参与本轮，也不写回 after（随 SyncState.save 消失）
+        for (String rel : new HashSet<>(base.keySet())) {
+            if (isIgnored(rel)) base.remove(rel);
+        }
         Map<String, SyncState.Entry> after = new HashMap<>();
 
         Set<String> all = new HashSet<>();
@@ -117,6 +159,8 @@ public class SyncEngine {
             File l = local.get(rel);
             SyncState.Entry b = base.get(rel);
             done++;
+            // 数据安全红线：忽略路径绝不触发上传/下载/删除，即使旧服务端清单里还有
+            if (isIgnored(rel)) continue;
             try {
                 if (r != null && l != null) {
                     long localSize = l.length();

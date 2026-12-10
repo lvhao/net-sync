@@ -130,10 +130,13 @@ cp android/app/build/outputs/apk/debug/app-debug.apk out/netsync.apk
 
 | 排除项 | 原因 |
 |---|---|
-| `.git` `.smart-env` `.obsidian` | 体积大、各设备各建各的 |
-| `copilot` `videos` | 缓存与大素材，手机不需要 |
-| `*.db` `*.sqlite` 等数据库文件 | 运行中的数据库不适合边改边传 |
-| `*.conflict-*` `*.part` | 冲突副本与临时文件 |
+| `.git` `.obsidian` `.smart-env` `.netsync` `.cursor` `.claude` `.agents` `.copilot` `copilot` `node_modules` `__pycache__` `.venv` `videos` | 目录名命中任意一层就整目录跳过：体积大、各设备各建各的 |
+| `*.db` `*.sqlite`（含 `-wal` `-shm`） | 运行中的数据库不适合边改边传 |
+| `.DS_Store` `.AppleDouble` `.LSOverride` `._*` `.netsync-state` `.netsync-sent` | 系统与同步自身的状态文件 |
+| `*.part` `*.netsync-tmp` `*.swp` `*.swo` `*~` `*.conflict-*` `*.sync-conflict-*` | 临时文件与冲突副本 |
+
+规则对文件名大小写敏感；除目录名外都只匹配文件名本身（如 `my_node_modules.txt`、`notes.db.bak` 会正常同步）。
+服务端对忽略路径的 PUT/DELETE 一律返回 403，旧版客户端也不会把这些文件写进来。
 
 命令行版还支持在目录里放 `.netsyncignore`，一行一条规则。
 
